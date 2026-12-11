@@ -6,16 +6,15 @@ context: |
   DuckDB database and exposes it over a TCP API (default 0.0.0.0:7688).
 
   Tech stack: Rust (edition 2024, workspace with one member crate `luna`),
-  tokio (multi-thread runtime), duckdb-rs (bundled, re-exporting arrow via
-  `duckdb::arrow`; `arrow` 56 enables the `ipc` feature), async-channel,
+  tokio (multi-thread runtime), tokio-util (codec), duckdb-rs (bundled,
+  re-exporting arrow via `duckdb::arrow`; `arrow` 56 enables the `ipc` feature),
   hedge-rs, clap, anyhow, log/env_logger.
 
   Source layout (luna/src/):
     main.rs        process setup, DuckDB base connection, hedge-rs, shutdown
     args.rs        clap CLI flags
-    tcp_server.rs  TCP listener, wire framing, AUTH, command dispatch
-    gen_work.rs    WorkCmd enum, WorkPool thread pool, DuckDB execution
-    ipc_writer.rs  std::io::Write shim over tokio's OwnedWriteHalf
+    tcp_server.rs  TCP listener, FramedRead decoder, AUTH, per-connection dispatch
+    gen_work.rs    synchronous DuckDB execution and Arrow IPC chunk streaming
     op_handler.rs  hedge-rs cluster comms (leader election, currently log-only)
     utils.rs       helpers
 
