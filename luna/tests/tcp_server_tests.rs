@@ -398,10 +398,13 @@ async fn large_result_streams_progressively_and_survives_mid_stream_disconnect()
 #[tokio::test]
 async fn bind_failure_exits_nonzero() {
     let server = TestServer::spawn(&[]).await.expect("spawn first server");
+    let home_dir = common::db_home_dir().await.expect("db home dir");
 
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_luna"))
         .arg("--api-host-port")
         .arg(&server.addr)
+        .arg("--db-home-dir")
+        .arg(home_dir)
         .output()
         .expect("spawn second server");
 

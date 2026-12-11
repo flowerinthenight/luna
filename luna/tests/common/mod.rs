@@ -1,22 +1,67 @@
 use anyhow::{Result, anyhow, bail};
-use duckdb::arrow::{
-    array::{Array, StringArray},
-    ipc::reader::StreamReader,
-    record_batch::RecordBatch,
+use duckdb::{
+    Connection,
+    arrow::{
+        array::{Array, StringArray},
+        ipc::reader::StreamReader,
+        record_batch::RecordBatch,
+    },
+    params,
 };
 use std::{
-    io::Cursor,
+    collections::HashSet,
+    io::{Cursor, Read},
     net::TcpListener,
     process::{Child, Command, Stdio},
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
+    sync::OnceCell,
     time::timeout,
 };
 
 pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+static DB_HOME_DIR: OnceCell<String> = OnceCell::const_new();
+static USED_PORTS: OnceLock<Mutex<HashSet<u16>>> = OnceLock::new();
+
+/// Pre-installs the DuckDB `httpfs` extension once into a test-scoped home
+/// directory so parallel `luna` test processes do not race on `INSTALL httpfs;`.
+pub async fn db_home_dir() -> Result<&'static str> {
+    let dir = DB_HOME_DIR
+        .get_or_try_init(|| async {
+            let path = std::env::temp_dir().join(format!("luna-test-home-{}", std::process::id()));
+            std::fs::create_dir_all(&path)?;
+            let dir_str = path.to_string_lossy().into_owned();
+            let dir_clone = dir_str.clone();
+            tokio::task::spawn_blocking(move || -> Result<()> {
+                let conn = Connection::open_in_memory()?;
+                conn.execute(&format!("SET home_directory = '{dir_clone}';"), params![])?;
+                conn.execute("INSTALL httpfs;", params![])?;
+                conn.execute("LOAD httpfs;", params![])?;
+                Ok(())
+            })
+            .await??;
+            Ok::<String, anyhow::Error>(dir_str)
+        })
+        .await?;
+    Ok(dir.as_str())
+}
+
+fn allocate_port() -> Result<u16> {
+    let mut used = USED_PORTS.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap();
+    for _ in 0..100 {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        if used.insert(port) {
+            return Ok(port);
+        }
+    }
+    bail!("failed to allocate unique test port");
+}
 
 pub struct TestServer {
     pub addr: String,
@@ -25,14 +70,15 @@ pub struct TestServer {
 
 impl TestServer {
     pub async fn spawn(extra_args: &[&str]) -> Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let port = listener.local_addr()?.port();
-        drop(listener);
+        let home_dir = db_home_dir().await?;
+        let port = allocate_port()?;
 
         let addr = format!("127.0.0.1:{port}");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_luna"));
         cmd.arg("--api-host-port")
             .arg(&addr)
+            .arg("--db-home-dir")
+            .arg(home_dir)
             .args(extra_args)
             .env("RUST_LOG", "info")
             .stdout(Stdio::piped())
@@ -42,7 +88,11 @@ impl TestServer {
 
         for _ in 0..100 {
             if let Some(status) = child.try_wait()? {
-                bail!("luna exited early with status {status}");
+                let mut stderr = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                bail!("luna exited early with status {status}; stderr:\n{stderr}");
             }
             if TcpStream::connect(&addr).await.is_ok() {
                 return Ok(Self { addr, child });
