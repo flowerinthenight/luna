@@ -1,15 +1,20 @@
 use crate::IpcWriter;
 use crate::tcp_server::{EMPTY, OK};
 use anyhow::{Result, anyhow};
-use arrow_array::{RecordBatch, StringArray};
-use arrow_ipc::writer::StreamWriter;
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use async_channel::{Receiver as AsyncReceiver, Sender as AsyncSender};
-use duckdb::{Connection, arrow::record_batch::RecordBatch as DuckRecordBatch, params};
+use duckdb::{
+    Connection,
+    arrow::{
+        array::StringArray,
+        datatypes::{DataType, Field, Schema},
+        ipc::writer::StreamWriter,
+        record_batch::RecordBatch,
+    },
+    params,
+};
 use std::{
     collections::HashMap,
     fmt::Write as _,
-    mem,
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
 };
@@ -219,7 +224,7 @@ fn proto_duck_query(
     write_half: Arc<Mutex<OwnedWriteHalf>>,
     query: String,
 ) -> Result<usize> {
-    let mut rbs: Vec<DuckRecordBatch> = vec![];
+    let mut rbs: Vec<RecordBatch> = vec![];
     let mut errs = vec![];
     let mut stmt = vec![];
     match conn.prepare(&query) {
@@ -260,26 +265,12 @@ fn proto_duck_query(
         handle: rt.handle(),
     };
 
-    let (schema, _, _) = rbs[0].clone().into_parts();
-    let schema_t: SchemaRef;
-    unsafe {
-        // Safety: duckdb's SchemaRef and arrow's SchemaRef
-        // are the same types (ensured by the same version).
-        schema_t = mem::transmute(schema);
-    }
-
-    let mut sw = StreamWriter::try_new(&mut writer, &schema_t)?;
+    let schema = rbs[0].schema();
+    let mut sw = StreamWriter::try_new(&mut writer, &schema)?;
 
     let n = rbs.len();
-    for rb in rbs {
-        let rb_t: RecordBatch;
-        unsafe {
-            // Safety: duckdb's RecordBatch and arrow's RecordBatch
-            // are the same types (ensured by the same version).
-            rb_t = mem::transmute(rb);
-        }
-
-        let _ = sw.write(&rb_t);
+    for rb in &rbs {
+        let _ = sw.write(rb);
     }
 
     let _ = sw.finish();

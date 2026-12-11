@@ -10,9 +10,6 @@ repository = { workspace = true }
 [dependencies]
 anyhow = { workspace = true }
 arrow = { workspace = true }
-arrow-array = { workspace = true }
-arrow-ipc = { workspace = true }
-arrow-schema = { workspace = true }
 async-channel = { workspace = true }
 bcrypt = { workspace = true }
 clap = { workspace = true }

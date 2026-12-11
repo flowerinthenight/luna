@@ -1,0 +1,69 @@
+schema: spec-driven
+
+context: |
+  Luna is an in-memory, columnar (OLAP) SQL server for object storage data,
+  built on DuckDB and Apache Arrow. A Luna process owns a single in-memory
+  DuckDB database and exposes it over a TCP API (default 0.0.0.0:7688).
+
+  Tech stack: Rust (edition 2024, workspace with one member crate `luna`),
+  tokio (multi-thread runtime), duckdb-rs (bundled, re-exporting arrow via
+  `duckdb::arrow`; `arrow` 56 enables the `ipc` feature), async-channel,
+  hedge-rs, clap, anyhow, log/env_logger.
+
+  Source layout (luna/src/):
+    main.rs        process setup, DuckDB base connection, hedge-rs, shutdown
+    args.rs        clap CLI flags
+    tcp_server.rs  TCP listener, wire framing, AUTH, command dispatch
+    gen_work.rs    WorkCmd enum, WorkPool thread pool, DuckDB execution
+    ipc_writer.rs  std::io::Write shim over tokio's OwnedWriteHalf
+    op_handler.rs  hedge-rs cluster comms (leader election, currently log-only)
+    utils.rs       helpers
+
+  Wire protocol: requests use a variant of Redis RESP bulk strings,
+  `$<len>\r\n<prefix><sql>\r\n`, where prefix is `x:` (execute) or `q:` (query).
+  Optional per-connection auth via `AUTH <password>\r\n` when --passwd is set.
+  Responses are always Arrow IPC stream format, including errors, which are a
+  two-column (input, error) RecordBatch. The protocol has no request IDs, so
+  responses must be returned in request order.
+
+  Clients: luna-go (a Go database/sql driver) and lunactl (test CLI). Both are
+  separate repos. Wire-protocol compatibility with them is a hard constraint
+  unless a change explicitly proposes a protocol version bump.
+
+  Roadmap: distributed query routing across hedge-rs cluster members is
+  committed work, not speculative. hedge-rs leader election is already wired up
+  and op_handler.rs is a placeholder for it.
+
+  hedge-rs is deliberately synchronous and is staying that way: no tokio, std::net
+  with thread-per-peer, a blocking send(), and a broadcast() that streams replies
+  through a std::sync::mpsc::Sender and fans out internally on its own threads.
+  Luna makes one blocking call rather than writing concurrent fan-out. Do not
+  assume cluster work argues for an async design; it does not. Spanner is reached
+  only through spindle-rs, which owns a private tokio runtime on its own thread
+  and exposes a blocking API, so its async client never meets luna's runtime.
+
+  Conventions: rustfmt.toml governs formatting; run `cargo fmt` and
+  `cargo clippy` before finishing. Commit subjects are lowercase and terse.
+  Do not use em-dashes or emojis in code, comments, docs, or commit messages.
+
+# Per-artifact rules (optional)
+# Add custom rules for specific artifacts.
+# Example:
+#   rules:
+#     proposal:
+#       - Keep proposals under 500 words
+#       - Always include a "Non-goals" section
+#     tasks:
+#       - Break tasks into chunks of max 2 hours
+
+# Per-operation guidance (optional)
+# Add advisory guidance for how apply and archive work should be conducted.
+# This is separate from artifact rules above.
+# Example:
+#   operations:
+#     apply:
+#       guidance:
+#         - Keep test summaries concise
+#     archive:
+#       guidance:
+#         - Summarize the archive outcome before finishing

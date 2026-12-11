@@ -1,8 +1,11 @@
 pub mod cur_columns;
 
 use anyhow::Result;
-use arrow_array::{Float64Array, Int32Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
+use duckdb::arrow::{
+    array::{Float64Array, Int32Array, StringArray},
+    datatypes::{DataType, Field, Schema},
+    record_batch::RecordBatch,
+};
 use std::sync::Arc;
 
 #[allow(dead_code)]

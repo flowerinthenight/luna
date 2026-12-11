@@ -1,5 +1,10 @@
+a.out
 debug
 target
 **/*.rs.bk
 *.pdb
 **/mutants.out*/
+
+docker-dev.sh
+setup-dev.sh
+run-tests.sh

@@ -1,7 +1,5 @@
-> [!IMPORTANT]
-> **This project is now on its own org at (https://github.com/luna-hq/luna/).**
-
----
+> [!CAUTION]
+> **Alpha-level software.** Development is actively ongoing. API will most likely change.
 
 [![main](https://github.com/flowerinthenight/luna/actions/workflows/main.yml/badge.svg)](https://github.com/flowerinthenight/luna/actions/workflows/main.yml)
 
@@ -12,6 +10,10 @@
 > [!NOTE]
 > - Luna's development is supported (and funded) by [Alphaus, Inc.](https://www.alphaus.cloud/en/) as it's also being used internally.
 > - At the moment, Luna is tested (and expected) to run on a single machine, although support for distributed clusters is part of the goal in the (near) future.
+
+Available client libraries:
+
+* [`luna-go`](https://github.com/luna-hq/luna-go/) - SQL driver for Go
 
 ## API specs
 
@@ -197,6 +199,22 @@ $ lunactl -p "DESCRIBE users;"
 $ lunactl -p "SELECT id, email FROM users LIMIT 5;"
 ```
 
+You can also build and run Luna using Docker and Docker Compose:
+
+```sh
+# Build the Docker image
+$ docker build -t luna .
+
+# The provided `docker-compose.yml` sets up Luna
+# with persistent data and test data mounted.
+$ docker compose up -d
+
+# The server will be available on port 7688
+
+# To stop the server:
+$ docker compose down
+```
+
 ## Running on a GCP MIG
 
 A sample cloud-init [startup script](./luna/scripts/startup-gcp-mig.sh) is provided for spinning up a [Managed Instance Group](https://cloud.google.com/compute/docs/instance-groups#managed_instance_groups) with Luna running as a systemd service.
@@ -263,8 +281,7 @@ $ g-ssh-cmd asg luna-asg 'journalctl -f' --key keyName.pem
 ## Todo
 
 - [ ] Client SDK (and samples) for mainstream programming languages
-- [ ] A basic HTTP server for HTTP1.1-style requests
-- [ ] A basic gRPC server for streaming style requests
+  - [x] SQL driver for Go
 - [ ] Authentication, users, and ACLs
   - [x] Simple, server-level password auth
 - [ ] Preload data import(s) on startup
