@@ -13,8 +13,8 @@ repository = "https://github.com/flowerinthenight/luna"
 anyhow = "1.0.100"
 # Enable the `ipc` feature on duckdb's re-exported `arrow` crate (must match duckdb's major version).
 arrow = { version = "56", default-features = false, features = ["ipc"] }
-async-channel = "=2.5.0"
 bcrypt = "0.17.1"
+bytes = "1.10.1"
 clap = { version = "4.5.53", features = ["derive"] }
 ctrlc = "3.5.1"
 duckdb = { version = "1.4.3", features = ["bundled"] }
@@ -28,3 +28,5 @@ num_cpus = "1.17.0"
 rustls = { version = "0.23.35", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 scopeguard = "1.2.0"
 tokio = { version = "1.48.0", features = ["full"] }
+tokio-stream = "0.1.17"
+tokio-util = { version = "0.7.16", features = ["codec"] }

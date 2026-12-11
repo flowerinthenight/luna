@@ -1,0 +1,414 @@
+mod common;
+
+use common::{MAX_FRAME_LEN, TestClient, TestServer, extract_status};
+use duckdb::arrow::array::{Array, Int32Array, Int64Array};
+use std::time::Duration;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::timeout,
+};
+
+#[tokio::test]
+async fn smoke_start_and_stop() {
+    let server = TestServer::spawn(&[]).await.expect("spawn server");
+    let _client = server.connect().await.expect("connect");
+}
+
+#[tokio::test]
+async fn characterization_basic_requests() {
+    let server = TestServer::spawn(&[]).await.expect("spawn server");
+    let mut client = server.connect().await.expect("connect");
+
+    // 1. Single x: execute returns OK
+    let (input, status) = client
+        .exec("CREATE TABLE t1 (id INTEGER, name VARCHAR);")
+        .await
+        .expect("create table");
+    assert_eq!(input, "CREATE TABLE t1 (id INTEGER, name VARCHAR);");
+    assert_eq!(status, "OK");
+
+    // 2. Empty query result returns EMPTY
+    let batches = client.query("SELECT * FROM t1;").await.expect("empty query");
+    let (_, status) = extract_status(&batches).expect("empty status");
+    assert_eq!(status, "EMPTY");
+
+    // 3. Insert and query rows
+    let (_, status) = client
+        .exec("INSERT INTO t1 VALUES (1, 'alice'), (2, 'bob');")
+        .await
+        .expect("insert");
+    assert_eq!(status, "OK");
+
+    let batches = client.query("SELECT id FROM t1 ORDER BY id;").await.expect("select");
+    assert_eq!(batches.len(), 1);
+    let ids = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("Int32Array");
+    assert_eq!(ids.len(), 2);
+    assert_eq!(ids.value(0), 1);
+    assert_eq!(ids.value(1), 2);
+
+    // 4. Invalid SQL returns database error and keeps connection open
+    let batches = client
+        .query("SELECT * FROM does_not_exist;")
+        .await
+        .expect("invalid sql");
+    let (input, err) = extract_status(&batches).expect("error status");
+    assert_eq!(input, "SELECT * FROM does_not_exist;");
+    assert!(err.contains("does_not_exist"), "unexpected error: {err}");
+
+    // 5. Unknown prefix returns error and keeps connection open
+    client.send_frame("z:SELECT 1;").await.expect("send unknown prefix");
+    let batches = client.read_ipc_stream().await.expect("unknown prefix resp");
+    let (_, err) = extract_status(&batches).expect("unknown prefix status");
+    assert!(err.contains("z:"), "expected prefix in error, got: {err}");
+
+    // 6. Malformed frame returns error and keeps connection open
+    client.send_raw(b"NOT_A_FRAME\r\n").await.expect("send malformed");
+    let batches = client.read_ipc_stream().await.expect("malformed resp");
+    let (_, err) = extract_status(&batches).expect("malformed status");
+    assert!(
+        err.to_uppercase().contains("INVALID"),
+        "expected INVALID in error, got: {err}"
+    );
+
+    // 7. Connection is still usable after all errors above
+    let batches = client.query("SELECT 42 AS answer;").await.expect("still alive");
+    let col = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("Int32Array");
+    assert_eq!(col.value(0), 42);
+}
+
+#[tokio::test]
+async fn auth_per_connection() {
+    let server = TestServer::spawn(&["--passwd", "secret123"])
+        .await
+        .expect("spawn with passwd");
+
+    // Wrong password returns DENIED and closes connection
+    let mut bad = server.connect().await.expect("connect bad");
+    bad.send_auth("wrong").await.expect("send wrong auth");
+    let batches = bad.read_ipc_stream().await.expect("read denied");
+    let (_, err) = extract_status(&batches).expect("denied status");
+    assert_eq!(err, "DENIED");
+
+    let mut eof_buf = [0u8; 16];
+    let n = timeout(Duration::from_secs(2), bad.stream.read(&mut eof_buf))
+        .await
+        .expect("read eof timeout")
+        .expect("read eof");
+    assert_eq!(n, 0, "expected connection closed after DENIED");
+
+    // Non-AUTH first frame returns DENIED and closes connection
+    let mut unauth = server.connect().await.expect("connect unauth");
+    unauth.send_frame("q:SELECT 1;").await.expect("send unauth query");
+    let batches = unauth.read_ipc_stream().await.expect("read denied 2");
+    let (_, err) = extract_status(&batches).expect("denied status 2");
+    assert_eq!(err, "DENIED");
+
+    // Correct AUTH unlocks connection
+    let mut good = server.connect().await.expect("connect good");
+    good.send_auth("secret123").await.expect("send good auth");
+    let batches = good.read_ipc_stream().await.expect("read ok");
+    let (_, status) = extract_status(&batches).expect("auth ok status");
+    assert_eq!(status, "OK");
+
+    let batches = good.query("SELECT 7;").await.expect("query after auth");
+    let col = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("Int32Array");
+    assert_eq!(col.value(0), 7);
+
+    // Second connection must authenticate independently
+    let mut second = server.connect().await.expect("connect second");
+    second.send_frame("q:SELECT 7;").await.expect("send second unauth");
+    let batches = second.read_ipc_stream().await.expect("read second denied");
+    let (_, err) = extract_status(&batches).expect("second denied");
+    assert_eq!(err, "DENIED");
+}
+
+#[tokio::test]
+async fn complete_consumption_two_frames_in_one_write() {
+    let server = TestServer::spawn(&[]).await.expect("spawn server");
+    let mut client = server.connect().await.expect("connect");
+
+    let mut both = TestClient::encode_frame("q:SELECT 10;");
+    both.extend_from_slice(&TestClient::encode_frame("q:SELECT 20;"));
+    client.send_raw(&both).await.expect("write two frames");
+
+    let b1 = client.read_ipc_stream().await.expect("first response");
+    let b2 = client.read_ipc_stream().await.expect("second response");
+
+    let c1 = b1[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("Int32Array");
+    let c2 = b2[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("Int32Array");
+    assert_eq!(c1.value(0), 10);
+    assert_eq!(c2.value(0), 20);
+}
+
+#[tokio::test]
+async fn bounded_frame_length_rejects_oversized_header() {
+    // 1. Before auth when --passwd is set: connection closes without sending DENIED
+    let server = TestServer::spawn(&["--passwd", "secret123"])
+        .await
+        .expect("spawn server");
+    let mut client = server.connect().await.expect("connect");
+
+    let oversized = MAX_FRAME_LEN + 1;
+    client
+        .send_raw(format!("${oversized}\r\n").as_bytes())
+        .await
+        .expect("send oversized header");
+
+    let mut received = Vec::new();
+    let closed = timeout(Duration::from_secs(3), client.stream.read_to_end(&mut received)).await;
+    assert!(
+        matches!(closed, Ok(Ok(_))),
+        "expected server to close connection on oversized frame header"
+    );
+    assert!(
+        received.is_empty(),
+        "expected immediate close without auth response, got {} bytes",
+        received.len()
+    );
+
+    // Server remains healthy for normal connections
+    let mut good = server.connect().await.expect("connect good");
+    good.send_auth("secret123").await.expect("auth");
+    let batches = good.read_ipc_stream().await.expect("auth ok");
+    let (_, status) = extract_status(&batches).expect("status");
+    assert_eq!(status, "OK");
+
+    // 2. Without --passwd: oversized header also rejected immediately
+    let open_server = TestServer::spawn(&[]).await.expect("spawn open server");
+    let mut c = open_server.connect().await.expect("connect open");
+    c.send_raw(format!("${oversized}\r\n").as_bytes())
+        .await
+        .expect("send oversized header");
+    let mut open_received = Vec::new();
+    let closed = timeout(Duration::from_secs(3), c.stream.read_to_end(&mut open_received)).await;
+    assert!(matches!(closed, Ok(Ok(_))));
+    assert!(open_received.is_empty());
+}
+
+#[tokio::test]
+async fn per_connection_sessions_transactions_and_temp_tables() {
+    let server = TestServer::spawn(&[]).await.expect("spawn server");
+    let mut c1 = server.connect().await.expect("connect c1");
+    let mut c2 = server.connect().await.expect("connect c2");
+
+    // Persistent table setup
+    let (_, status) = c1.exec("CREATE TABLE items (v INTEGER);").await.unwrap();
+    assert_eq!(status, "OK");
+
+    // Transaction commit
+    assert_eq!(c1.exec("BEGIN TRANSACTION;").await.unwrap().1, "OK");
+    assert_eq!(c1.exec("INSERT INTO items VALUES (100);").await.unwrap().1, "OK");
+    assert_eq!(c1.exec("COMMIT;").await.unwrap().1, "OK");
+
+    let b = c2.query("SELECT COUNT(*) FROM items;").await.unwrap();
+    let cnt = b[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(cnt.value(0), 1);
+
+    // Transaction rollback
+    assert_eq!(c1.exec("BEGIN TRANSACTION;").await.unwrap().1, "OK");
+    assert_eq!(c1.exec("INSERT INTO items VALUES (200);").await.unwrap().1, "OK");
+    assert_eq!(c1.exec("ROLLBACK;").await.unwrap().1, "OK");
+
+    let b = c2.query("SELECT COUNT(*) FROM items;").await.unwrap();
+    let cnt = b[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(cnt.value(0), 1);
+
+    // Temp table visible on c1, not visible on c2
+    assert_eq!(c1.exec("CREATE TEMP TABLE my_tmp (x INTEGER);").await.unwrap().1, "OK");
+    assert_eq!(c1.exec("INSERT INTO my_tmp VALUES (77);").await.unwrap().1, "OK");
+
+    let b = c1.query("SELECT x FROM my_tmp;").await.unwrap();
+    let col = b[0].column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(col.value(0), 77);
+
+    let b2 = c2.query("SELECT x FROM my_tmp;").await.unwrap();
+    let (_, err) = extract_status(&b2).unwrap();
+    assert!(
+        err.contains("my_tmp"),
+        "expected missing temp table error on c2, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn response_ordering_slow_then_fast() {
+    let server = TestServer::spawn(&[]).await.expect("spawn server");
+    let mut client = server.connect().await.expect("connect");
+
+    let slow = "q:SELECT COUNT(*) AS n FROM range(5000000);";
+    let fast = "q:SELECT 999 AS n;";
+    let mut payload = TestClient::encode_frame(slow);
+    payload.extend_from_slice(&TestClient::encode_frame(fast));
+    client.send_raw(&payload).await.expect("send slow+fast");
+
+    let b1 = client.read_ipc_stream().await.expect("slow response");
+    let b2 = client.read_ipc_stream().await.expect("fast response");
+
+    let c1 = b1[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    let c2 = b2[0].column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(c1.value(0), 5_000_000);
+    assert_eq!(c2.value(0), 999);
+}
+
+#[tokio::test]
+async fn split_frame_across_segments_and_embedded_crlf() {
+    let server = TestServer::spawn(&[]).await.expect("spawn server");
+    let mut client = server.connect().await.expect("connect");
+
+    let frame = TestClient::encode_frame("q:SELECT\r\n123\r\nAS v;");
+    let mid = frame.len() / 2;
+    client.stream.write_all(&frame[..mid]).await.unwrap();
+    client.stream.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    client.stream.write_all(&frame[mid..]).await.unwrap();
+    client.stream.flush().await.unwrap();
+
+    let b = client.read_ipc_stream().await.expect("split frame response");
+    let c = b[0].column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(c.value(0), 123);
+}
+
+#[tokio::test]
+async fn abandoned_transaction_rolls_back_and_concurrent_sessions_isolated() {
+    let server = TestServer::spawn(&[]).await.expect("spawn server");
+    let mut c1 = server.connect().await.expect("connect c1");
+    let mut c2 = server.connect().await.expect("connect c2");
+
+    assert_eq!(c1.exec("CREATE TABLE tx_iso (v INTEGER);").await.unwrap().1, "OK");
+
+    // Start transaction on c1, insert a row, verify c2 does not see it, then drop c1.
+    assert_eq!(c1.exec("BEGIN TRANSACTION;").await.unwrap().1, "OK");
+    assert_eq!(c1.exec("INSERT INTO tx_iso VALUES (1);").await.unwrap().1, "OK");
+
+    let b = c2.query("SELECT COUNT(*) FROM tx_iso;").await.unwrap();
+    let cnt = b[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(cnt.value(0), 0, "c2 must not see uncommitted row from c1");
+
+    // Abandon c1 without committing
+    drop(c1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let b = c2.query("SELECT COUNT(*) FROM tx_iso;").await.unwrap();
+    let cnt = b[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(cnt.value(0), 0, "abandoned transaction must roll back");
+
+    // c2 can still run its own transaction cleanly
+    assert_eq!(c2.exec("BEGIN TRANSACTION;").await.unwrap().1, "OK");
+    assert_eq!(c2.exec("INSERT INTO tx_iso VALUES (2);").await.unwrap().1, "OK");
+    assert_eq!(c2.exec("COMMIT;").await.unwrap().1, "OK");
+
+    let b = c2.query("SELECT COUNT(*) FROM tx_iso;").await.unwrap();
+    let cnt = b[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    assert_eq!(cnt.value(0), 1);
+}
+
+#[tokio::test]
+async fn concurrency_bound_and_auth_while_saturated() {
+    let server = TestServer::spawn(&["--max-concurrent-queries", "2", "--passwd", "pw123"])
+        .await
+        .expect("spawn server");
+
+    // Launch 4 concurrent slow queries; all must complete without error.
+    let mut handles = Vec::new();
+    for i in 0..4 {
+        let mut c = server.connect().await.expect("connect");
+        c.send_auth("pw123").await.expect("auth");
+        let auth_b = c.read_ipc_stream().await.expect("auth resp");
+        assert_eq!(extract_status(&auth_b).unwrap().1, "OK");
+
+        handles.push(tokio::spawn(async move {
+            let batches = c
+                .query(&format!("SELECT COUNT(*) + {i} AS res FROM range(3000000);"))
+                .await
+                .expect("slow query");
+            let col = batches[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+            col.value(0)
+        }));
+    }
+
+    // While queries are in flight, a fresh connection must still authenticate without
+    // being blocked by the query semaphore.
+    let mut auth_client = server.connect().await.expect("connect auth client");
+    auth_client.send_auth("pw123").await.expect("send auth");
+    let auth_resp = timeout(Duration::from_secs(2), auth_client.read_ipc_stream())
+        .await
+        .expect("auth must not stall behind query semaphore")
+        .expect("read auth");
+    assert_eq!(extract_status(&auth_resp).unwrap().1, "OK");
+
+    for (i, h) in handles.into_iter().enumerate() {
+        let val = h.await.expect("join");
+        assert_eq!(val, 3_000_000 + i as i64);
+    }
+}
+
+#[tokio::test]
+async fn large_result_streams_progressively_and_survives_mid_stream_disconnect() {
+    let server = TestServer::spawn(&[]).await.expect("spawn server");
+
+    // 1. Progressive streaming: first bytes arrive immediately while generating 200k rows.
+    let mut c = server.connect().await.expect("connect");
+    c.send_frame("q:SELECT range AS id, repeat('x', 64) AS pad FROM range(200000);")
+        .await
+        .expect("send large query");
+
+    let mut first_chunk = [0u8; 8];
+    timeout(Duration::from_secs(5), c.stream.read_exact(&mut first_chunk))
+        .await
+        .expect("first bytes should arrive progressively")
+        .expect("read first header");
+    assert_eq!(u32::from_le_bytes(first_chunk[0..4].try_into().unwrap()), 0xFFFF_FFFF);
+
+    // 2. Abandon the connection mid-result and also abandon another connection mid-request.
+    drop(c);
+
+    let mut partial = server.connect().await.expect("connect partial");
+    partial
+        .send_raw(b"$50\r\nq:SELECT 1")
+        .await
+        .expect("send partial frame");
+    drop(partial);
+
+    // 3. A new connection must still succeed cleanly.
+    let mut fresh = server.connect().await.expect("connect fresh");
+    let b = fresh.query("SELECT 555 AS ok;").await.expect("fresh query");
+    let col = b[0].column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(col.value(0), 555);
+}
+
+#[tokio::test]
+async fn bind_failure_exits_nonzero() {
+    let server = TestServer::spawn(&[]).await.expect("spawn first server");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_luna"))
+        .arg("--api-host-port")
+        .arg(&server.addr)
+        .output()
+        .expect("spawn second server");
+
+    assert!(!out.status.success(), "second server on in-use port must exit non-zero");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failed to bind") || stderr.contains("Address already in use"),
+        "expected bind error in stderr, got: {stderr}"
+    );
+}

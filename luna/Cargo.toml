@@ -10,8 +10,8 @@ repository = { workspace = true }
 [dependencies]
 anyhow = { workspace = true }
 arrow = { workspace = true }
-async-channel = { workspace = true }
 bcrypt = { workspace = true }
+bytes = { workspace = true }
 clap = { workspace = true }
 ctrlc = { workspace = true }
 duckdb = { workspace = true }
@@ -23,3 +23,5 @@ num_cpus = { workspace = true }
 rustls = { workspace = true }
 scopeguard = { workspace = true }
 tokio = { workspace = true }
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true }

@@ -1,6 +1,5 @@
 mod args;
 mod gen_work;
-mod ipc_writer;
 mod op_handler;
 mod tcp_server;
 mod utils;
@@ -9,11 +8,8 @@ use anyhow::{Result, anyhow};
 use args::Args;
 use bcrypt::hash;
 use clap::Parser;
-use ctrlc;
 use duckdb::{Connection, params};
-use gen_work::{WorkCmd, WorkPool};
 use hedge_rs::*;
-use ipc_writer::IpcWriter;
 use log::*;
 use std::{
     fmt::Write as _,
@@ -21,12 +17,17 @@ use std::{
         Arc, Mutex,
         mpsc::{Receiver, Sender, channel},
     },
+    time::Duration,
 };
 use tcp_server::TcpServer;
-use tokio::runtime::Builder;
+use tokio::{runtime::Builder, sync::watch};
 
 #[macro_use(defer)]
 extern crate scopeguard;
+
+/// Extra blocking-pool threads above `--max-concurrent-queries` for bcrypt
+/// verification and non-query blocking tasks.
+const BLOCKING_POOL_HEADROOM: usize = 16;
 
 fn main() -> Result<()> {
     env_logger::init();
@@ -36,13 +37,16 @@ fn main() -> Result<()> {
         return scratch();
     }
 
+    let max_concurrent_queries = args.max_concurrent_queries;
     info!(
-        "start: api={}, node={}, lock={}/{}/{}",
-        &args.api_host_port, &args.node_id, &args.hedge_db, &args.hedge_table, &args.hedge_lockname,
+        "start: api={}, node={}, lock={}/{}/{}, max_concurrent_queries={}",
+        args.api_host_port, args.node_id, args.hedge_db, args.hedge_table, args.hedge_lockname, max_concurrent_queries,
     );
 
-    let (tx_ctrlc, rx_ctrlc) = channel();
-    ctrlc::set_handler(move || tx_ctrlc.send(()).unwrap())?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    ctrlc::set_handler(move || {
+        let _ = shutdown_tx.send(true);
+    })?;
 
     let mut op = vec![];
     if args.hedge_db != "?" {
@@ -70,7 +74,10 @@ fn main() -> Result<()> {
         op_handler::run(args.node_id.clone(), rx_comms);
     }
 
-    let rt = Arc::new(Builder::new_multi_thread().enable_all().build()?);
+    let rt = Builder::new_multi_thread()
+        .max_blocking_threads(max_concurrent_queries + BLOCKING_POOL_HEADROOM)
+        .enable_all()
+        .build()?;
 
     let base_conn = Connection::open_in_memory()?;
     let mut set_home_dir = String::new();
@@ -79,26 +86,22 @@ fn main() -> Result<()> {
     base_conn.execute("INSTALL httpfs;", params![])?;
     base_conn.execute("LOAD httpfs;", params![])?;
 
-    let (tx_work, rx_work) = async_channel::unbounded::<WorkCmd>();
-    let mut wp = WorkPool::new(rt.clone(), base_conn.try_clone()?, tx_work.clone(), rx_work.clone());
-    wp.run()?;
-
     let mut pass_hash = String::new();
     if args.passwd != "?" {
         pass_hash = hash(args.passwd, 4)?;
     }
 
-    TcpServer::new(
-        rt.clone(),
-        args.api_host_port.clone(),
-        Arc::new(tx_work.clone()),
+    let server = rt.block_on(TcpServer::bind(
+        &args.api_host_port,
+        base_conn,
         Arc::new(pass_hash),
-    )
-    .run();
+        max_concurrent_queries,
+    ))?;
 
-    rx_ctrlc.recv()?;
+    rt.block_on(server.run(shutdown_rx));
+    rt.shutdown_timeout(Duration::from_secs(5));
 
-    if op.len() > 0 {
+    if !op.is_empty() {
         let mut mg = match op[0].lock() {
             Err(e) => return Err(anyhow!("{e}")),
             Ok(v) => v,
@@ -107,7 +110,6 @@ fn main() -> Result<()> {
         mg.close();
     }
 
-    wp.close();
     Ok(())
 }
 

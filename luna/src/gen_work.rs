@@ -1,7 +1,5 @@
-use crate::IpcWriter;
 use crate::tcp_server::{EMPTY, OK};
-use anyhow::{Result, anyhow};
-use async_channel::{Receiver as AsyncReceiver, Sender as AsyncSender};
+use anyhow::Result;
 use duckdb::{
     Connection,
     arrow::{
@@ -12,166 +10,12 @@ use duckdb::{
     },
     params,
 };
-use std::{
-    collections::HashMap,
-    fmt::Write as _,
-    sync::{Arc, Mutex},
-    thread::{self, JoinHandle},
-};
-use tokio::{net::tcp::OwnedWriteHalf, runtime::Runtime};
+use log::warn;
+use std::{fmt::Write as _, sync::Arc};
+use tokio::sync::mpsc::Sender;
 
-#[derive(Debug)]
-pub enum WorkCmd {
-    Exit,
-    ProtoWriteError {
-        write_half: Arc<Mutex<OwnedWriteHalf>>,
-        input: String,
-        error: String,
-        tx_wait: AsyncSender<usize>,
-    },
-    ProtoDuckExecute {
-        write_half: Arc<Mutex<OwnedWriteHalf>>,
-        query: String,
-        tx_wait: AsyncSender<usize>,
-    },
-    ProtoDuckQuery {
-        write_half: Arc<Mutex<OwnedWriteHalf>>,
-        query: String,
-        tx_wait: AsyncSender<usize>,
-    },
-}
-
-pub struct WorkPool {
-    rt: Arc<Runtime>,
-    conn: Connection,
-    tx_work: AsyncSender<WorkCmd>,
-    rx_work: AsyncReceiver<WorkCmd>,
-    handles: Vec<Option<JoinHandle<Result<()>>>>,
-}
-
-impl WorkPool {
-    pub fn new(
-        rt: Arc<Runtime>,
-        conn: Connection,
-        tx_work: AsyncSender<WorkCmd>,
-        rx_work: AsyncReceiver<WorkCmd>,
-    ) -> Self {
-        WorkPool {
-            rt,
-            conn,
-            tx_work,
-            rx_work,
-            handles: vec![],
-        }
-    }
-
-    pub fn run(&mut self) -> Result<()> {
-        let rx_works: Arc<Mutex<HashMap<usize, AsyncReceiver<WorkCmd>>>> = Arc::new(Mutex::new(HashMap::new()));
-        let max = num_cpus::get() * 2;
-
-        for i in 0..max {
-            let rx_works = rx_works.clone();
-
-            {
-                let mut mg = match rx_works.lock() {
-                    Err(e) => return Err(anyhow!("{e}")),
-                    Ok(v) => v,
-                };
-
-                mg.insert(i, self.rx_work.clone());
-            }
-        }
-
-        for i in 0..max {
-            let rt_clone = self.rt.clone();
-            let conn = self.conn.try_clone()?;
-            let rx_works = rx_works.clone();
-            let h = thread::spawn(move || -> Result<()> {
-                loop {
-                    let mut rx = vec![];
-
-                    {
-                        let mg = match rx_works.lock() {
-                            Err(e) => return Err(anyhow!("{e}")),
-                            Ok(v) => v,
-                        };
-
-                        if let Some(v) = mg.get(&i) {
-                            rx = vec![v.clone()];
-                        }
-                    }
-
-                    let (tx_bridge, rx_bridge) = async_channel::unbounded::<WorkCmd>();
-                    rt_clone.block_on(async {
-                        tx_bridge.send(rx[0].recv().await.unwrap()).await.unwrap();
-                    });
-
-                    match rx_bridge.recv_blocking()? {
-                        WorkCmd::Exit => return Ok(()),
-                        WorkCmd::ProtoWriteError {
-                            write_half,
-                            input,
-                            error,
-                            tx_wait,
-                        } => {
-                            proto_write_error(rt_clone.clone(), write_half, input, error)?;
-                            tx_wait.send_blocking(0)?;
-                        }
-                        WorkCmd::ProtoDuckExecute {
-                            write_half,
-                            query,
-                            tx_wait,
-                        } => {
-                            tx_wait.send_blocking(proto_duck_execute(
-                                rt_clone.clone(),
-                                conn.try_clone()?,
-                                write_half,
-                                query,
-                            )?)?;
-                        }
-                        WorkCmd::ProtoDuckQuery {
-                            write_half,
-                            query,
-                            tx_wait,
-                        } => {
-                            tx_wait.send_blocking(proto_duck_query(
-                                rt_clone.clone(),
-                                conn.try_clone()?,
-                                write_half,
-                                query,
-                            )?)?;
-                        }
-                    }
-                }
-            });
-
-            self.handles.push(Some(h));
-        }
-
-        Ok(())
-    }
-
-    pub fn close(&mut self) {
-        for _ in &self.handles {
-            self.rt.clone().block_on(async {
-                self.tx_work.send(WorkCmd::Exit).await.unwrap();
-            });
-        }
-
-        for h in self.handles.iter_mut() {
-            if let Some(handle) = h.take() {
-                let _ = handle.join();
-            }
-        }
-    }
-}
-
-fn proto_write_error(
-    rt: Arc<Runtime>,
-    write_half: Arc<Mutex<OwnedWriteHalf>>,
-    input: String,
-    error: String,
-) -> Result<()> {
+/// Encodes a single-row two-column `(input, error)` status/error Arrow IPC stream.
+pub fn encode_status_ipc(input: &str, error: &str) -> Result<Vec<u8>> {
     let err_schema = Arc::new(Schema::new(vec![
         Field::new("input", DataType::Utf8, false),
         Field::new("error", DataType::Utf8, false),
@@ -185,32 +29,30 @@ fn proto_write_error(
         ],
     )?;
 
-    let mut writer = IpcWriter {
-        write_half: write_half,
-        handle: rt.handle(),
-    };
+    let mut sw = StreamWriter::try_new(Vec::new(), &err_schema)?;
+    sw.write(&err_rb)?;
+    sw.finish()?;
+    Ok(sw.into_inner()?)
+}
 
-    let mut sw = StreamWriter::try_new(&mut writer, &err_schema)?;
-    let _ = sw.write(&err_rb);
-    let _ = sw.finish();
+/// Emits a status or error Arrow IPC stream over the response channel.
+pub fn proto_write_error(tx: &Sender<Vec<u8>>, input: &str, error: &str) -> Result<()> {
+    let bytes = encode_status_ipc(input, error)?;
+    let _ = tx.blocking_send(bytes);
     Ok(())
 }
 
-fn proto_duck_execute(
-    rt: Arc<Runtime>,
-    conn: Connection,
-    write_half: Arc<Mutex<OwnedWriteHalf>>,
-    query: String,
-) -> Result<usize> {
+/// Executes a statement (`x:`) against the connection and emits `OK` or the DB error.
+pub fn proto_duck_execute(conn: &Connection, query: String, tx: &Sender<Vec<u8>>) -> Result<usize> {
     let mut ret: usize = 0;
     match conn.execute(&query, params![]) {
         Err(e) => {
             let mut err = String::new();
             write!(&mut err, "{e}")?;
-            proto_write_error(rt.clone(), write_half, query, err)?;
+            proto_write_error(tx, &query, &err)?;
         }
         Ok(n) => {
-            proto_write_error(rt.clone(), write_half, query, OK.to_string())?;
+            proto_write_error(tx, &query, OK)?;
             ret = n;
         }
     }
@@ -218,61 +60,110 @@ fn proto_duck_execute(
     Ok(ret)
 }
 
-fn proto_duck_query(
-    rt: Arc<Runtime>,
-    conn: Connection,
-    write_half: Arc<Mutex<OwnedWriteHalf>>,
-    query: String,
-) -> Result<usize> {
-    let mut rbs: Vec<RecordBatch> = vec![];
-    let mut errs = vec![];
-    let mut stmt = vec![];
-    match conn.prepare(&query) {
+/// Runs a query (`q:`) against the connection and incrementally streams Arrow IPC
+/// chunks (schema first, then each record batch, then EOS) over `tx`.
+pub fn proto_duck_query(conn: &Connection, query: String, tx: &Sender<Vec<u8>>) -> Result<usize> {
+    let mut stmt = match conn.prepare(&query) {
         Err(e) => {
             let mut err = String::new();
             write!(&mut err, "{e}")?;
-            errs.push(query.clone());
-            errs.push(err);
+            proto_write_error(tx, &query, &err)?;
+            return Ok(0);
         }
-        Ok(v) => stmt = vec![v],
+        Ok(v) => v,
     };
 
-    if stmt.len() > 0 {
-        match stmt[0].query_arrow([]) {
-            Err(e) => {
-                let mut err = String::new();
-                write!(&mut err, "{e}")?;
-                errs.push(query);
-                errs.push(err);
-            }
-            Ok(v) => {
-                rbs = v.collect();
-                if rbs.len() == 0 {
-                    errs.push(query);
-                    errs.push(EMPTY.to_string());
-                }
-            }
+    let mut iter = match stmt.query_arrow([]) {
+        Err(e) => {
+            let mut err = String::new();
+            write!(&mut err, "{e}")?;
+            proto_write_error(tx, &query, &err)?;
+            return Ok(0);
         }
-    }
+        Ok(v) => v,
+    };
 
-    if errs.len() == 2 {
-        proto_write_error(rt.clone(), write_half, errs[0].clone(), errs[1].clone())?;
+    let Some(first) = iter.next() else {
+        proto_write_error(tx, &query, EMPTY)?;
+        return Ok(0);
+    };
+
+    let schema = first.schema();
+    let mut sw = StreamWriter::try_new(Vec::new(), &schema)?;
+
+    // Flush the schema message immediately.
+    let schema_chunk = std::mem::take(sw.get_mut());
+    if !schema_chunk.is_empty() && tx.blocking_send(schema_chunk).is_err() {
         return Ok(0);
     }
 
-    let mut writer = IpcWriter {
-        write_half: write_half,
-        handle: rt.handle(),
-    };
+    let mut count = 0usize;
+    for rb in std::iter::once(first).chain(iter) {
+        if let Err(e) = sw.write(&rb) {
+            warn!("Arrow IPC write failed mid-stream: {}", e);
+            let _ = sw.finish();
+            let eos = std::mem::take(sw.get_mut());
+            if !eos.is_empty() {
+                let _ = tx.blocking_send(eos);
+            }
+            return Err(e.into());
+        }
+        count += 1;
 
-    let schema = rbs[0].schema();
-    let mut sw = StreamWriter::try_new(&mut writer, &schema)?;
-
-    let n = rbs.len();
-    for rb in &rbs {
-        let _ = sw.write(rb);
+        let batch_chunk = std::mem::take(sw.get_mut());
+        if !batch_chunk.is_empty() && tx.blocking_send(batch_chunk).is_err() {
+            // Receiver closed (client disconnected); stop producing remaining batches.
+            return Ok(count);
+        }
     }
 
-    let _ = sw.finish();
-    Ok(n)
+    sw.finish()?;
+    let eos_chunk = std::mem::take(sw.get_mut());
+    if !eos_chunk.is_empty() {
+        let _ = tx.blocking_send(eos_chunk);
+    }
+
+    Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use duckdb::arrow::ipc::reader::StreamReader;
+    use std::io::Cursor;
+
+    #[test]
+    fn query_streams_chunk_after_schema_and_after_each_batch() {
+        let conn = Connection::open_in_memory().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
+
+        // range(10000) produces multiple DuckDB vector chunks (2048 rows each).
+        let handle =
+            std::thread::spawn(move || proto_duck_query(&conn, "SELECT * FROM range(10000);".to_string(), &tx));
+
+        let mut chunks = Vec::new();
+        while let Some(c) = rx.blocking_recv() {
+            chunks.push(c);
+        }
+        let batch_count = handle.join().unwrap().unwrap();
+        assert!(batch_count >= 2, "expected multiple batches, got {batch_count}");
+        // Expect at least: 1 schema chunk + batch_count batch chunks + 1 EOS chunk.
+        assert_eq!(chunks.len(), batch_count + 2);
+
+        // Reassembling all chunks must form a valid Arrow IPC stream with 10000 rows.
+        let combined: Vec<u8> = chunks.into_iter().flatten().collect();
+        let reader = StreamReader::try_new(Cursor::new(combined), None).unwrap();
+        let total_rows: usize = reader.map(|b| b.unwrap().num_rows()).sum();
+        assert_eq!(total_rows, 10_000);
+    }
+
+    #[test]
+    fn query_returns_early_when_receiver_dropped() {
+        let conn = Connection::open_in_memory().unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(1);
+        drop(rx);
+
+        let res = proto_duck_query(&conn, "SELECT * FROM range(100000);".to_string(), &tx).unwrap();
+        assert_eq!(res, 0);
+    }
 }

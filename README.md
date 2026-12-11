@@ -28,10 +28,12 @@ $<length>\r\n<data>\r\n
 ```
 
 - The dollar sign (`$`) as the first byte.
-- One or more decimal digits (0..9) as the string's length, in bytes, as an unsigned, base-10 value.
+- One or more decimal digits (0..9) as the string's length, in bytes, as an unsigned, base-10 value. The maximum supported frame payload length is 16 MiB (`16,777,216` bytes); frames declaring a larger length are rejected before authentication and the connection is closed.
 - The `CRLF` terminator.
 - The data.
 - A final `CRLF`.
+
+Each TCP connection owns a dedicated DuckDB session for its lifetime. Session-scoped state (open transactions, temporary tables, and session-scoped settings) persists across statements on that connection and is rolled back or cleaned up when the connection closes. Persistent tables and objects are shared across all connections. Responses on a connection are always returned in request order (FIFO).
 
 The `<data>` section is further broken down into the following:
 
@@ -153,6 +155,19 @@ AUTH <password>\r\n
 Luna's authentication is per connection. Once authenticated, a client can continue sending commands to Luna for the duration of the connection. An invalid authentication will terminate the connection.
 
 The `AUTH` command is sent unencrypted. It does not protect against an attacker who has enough access to the network to perform eavesdropping.
+
+## Flags
+
+| Flag | Default | Description |
+| --- | --- | --- |
+| `--api-host-port` | `0.0.0.0:7688` | TCP API listen address (`host:port`). |
+| `--db-home-dir` | `/tmp` | DuckDB home directory. |
+| `--passwd` | `?` (disabled) | Require per-connection `AUTH <password>` when set. |
+| `--max-concurrent-queries` | host CPU count | Maximum number of statements executing against DuckDB concurrently. Requests above the limit wait in FIFO order. |
+| `--node-id` | `0.0.0.0:8080` | Node ID (`host:port`) for `hedge-rs`. |
+| `--hedge-db` | `?` (disabled) | Optional Spanner database path for `hedge-rs`. |
+| `--hedge-table` | `luna` | Optional Spanner lock table for `hedge-rs`. |
+| `--hedge-lockname` | `luna` | Optional lock name for `hedge-rs`. |
 
 ## Build and run (local)
 

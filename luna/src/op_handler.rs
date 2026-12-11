@@ -14,7 +14,7 @@ pub fn run(id: String, rx_comms: Receiver<Comms>) {
                         info!("[send()] received: {msg_s}");
 
                         let mut reply = String::new();
-                        write!(&mut reply, "echo '{msg_s}' from leader:{}", id.to_string())?;
+                        write!(&mut reply, "echo '{msg_s}' from leader:{id}")?;
                         tx.send(reply.as_bytes().to_vec())?;
                     }
                     Comms::Broadcast { msg, tx } => {
@@ -22,7 +22,7 @@ pub fn run(id: String, rx_comms: Receiver<Comms>) {
                         info!("[broadcast()] received: {msg_s}");
 
                         let mut reply = String::new();
-                        write!(&mut reply, "echo '{msg_s}' from {}", id.to_string())?;
+                        write!(&mut reply, "echo '{msg_s}' from {id}")?;
                         tx.send(reply.as_bytes().to_vec())?;
                     }
                     Comms::OnLeaderChange(state) => {

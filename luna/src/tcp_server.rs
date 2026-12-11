@@ -1,265 +1,537 @@
-use crate::WorkCmd;
-use anyhow::Result;
-use async_channel::Sender as AsyncSender;
+use crate::gen_work::{encode_status_ipc, proto_duck_execute, proto_duck_query};
+use anyhow::{Result, anyhow};
 use bcrypt::verify;
+use bytes::BytesMut;
+use duckdb::Connection;
 use log::*;
 use memchr::memmem;
 use std::{
-    fmt::Write as _,
-    sync::{Arc, Mutex},
-    thread,
-    time::Instant,
+    fmt,
+    future::Future,
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::{
-    io::AsyncReadExt,
-    net::{
-        TcpListener,
-        tcp::{OwnedReadHalf, OwnedWriteHalf},
-    },
-    runtime::Runtime,
+    io::AsyncWriteExt,
+    net::{TcpListener, TcpStream},
+    sync::{Semaphore, mpsc, watch},
 };
+use tokio_stream::StreamExt;
+use tokio_util::codec::{Decoder, FramedRead};
 
 pub const DELIM: &str = "\r\n";
 pub const EMPTY: &str = "EMPTY";
 pub const AUTH: &str = "AUTH";
 pub const OK: &str = "OK";
 
+/// Maximum permitted frame payload length (16 MiB).
+pub const MAX_FRAME_LEN: usize = 16 * 1024 * 1024;
+
+/// Maximum header line length for `$<len>\r\n` before rejecting.
+const MAX_HEADER_LINE_LEN: usize = 32;
+
+/// Maximum line length for non-`$` lines (such as `AUTH <password>\r\n`).
+const MAX_CONTROL_LINE_LEN: usize = 4096;
+
+/// Bounded response channel capacity between `spawn_blocking` and socket writer.
+const RESPONSE_CHANNEL_CAP: usize = 4;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    Execute(String),
+    Query(String),
+    Auth(String),
+    UnknownPrefix { prefix: String, input: String },
+    Malformed(String),
+}
+
+#[derive(Debug)]
+pub enum FrameError {
+    FrameTooLarge,
+    Io(io::Error),
+}
+
+impl fmt::Display for FrameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            FrameError::FrameTooLarge => {
+                write!(f, "frame exceeds maximum length of {MAX_FRAME_LEN} bytes")
+            }
+            FrameError::Io(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for FrameError {}
+
+impl From<io::Error> for FrameError {
+    fn from(e: io::Error) -> Self {
+        FrameError::Io(e)
+    }
+}
+
+#[derive(Default)]
+pub struct FrameDecoder;
+
+impl Decoder for FrameDecoder {
+    type Item = Request;
+    type Error = FrameError;
+
+    fn decode(&mut self, src: &mut BytesMut) -> std::result::Result<Option<Self::Item>, Self::Error> {
+        if src.is_empty() {
+            return Ok(None);
+        }
+
+        if src[0] == b'$' {
+            let Some(crlf_pos) = memmem::find(src, DELIM.as_bytes()) else {
+                if src.len() > MAX_HEADER_LINE_LEN {
+                    return Err(FrameError::FrameTooLarge);
+                }
+                return Ok(None);
+            };
+
+            let len_slice = &src[1..crlf_pos];
+            if !len_slice.is_empty() && len_slice.iter().all(|b| b.is_ascii_digit()) {
+                let len_str = std::str::from_utf8(len_slice).map_err(|_| FrameError::FrameTooLarge)?;
+                let len = match len_str.parse::<usize>() {
+                    Ok(v) if v <= MAX_FRAME_LEN => v,
+                    // Overflow or declared length above 16 MiB: reject before reserving.
+                    _ => return Err(FrameError::FrameTooLarge),
+                };
+
+                if len == 0 {
+                    let total = crlf_pos + 2 + 2;
+                    if src.len() < total {
+                        return Ok(None);
+                    }
+                    let _ = src.split_to(total);
+                    return Ok(Some(Request::Malformed(String::new())));
+                }
+
+                let payload_start = crlf_pos + 2;
+                let total = payload_start + len + 2;
+                if src.len() < total {
+                    return Ok(None);
+                }
+
+                let frame = src.split_to(total);
+                if &frame[total - 2..total] != DELIM.as_bytes() {
+                    let raw = String::from_utf8_lossy(&frame[..crlf_pos]).into_owned();
+                    return Ok(Some(Request::Malformed(raw)));
+                }
+
+                let payload = &frame[payload_start..payload_start + len];
+                if payload.len() < 2 {
+                    let raw = String::from_utf8_lossy(payload).into_owned();
+                    return Ok(Some(Request::Malformed(raw)));
+                }
+
+                return match &payload[0..2] {
+                    b"x:" => Ok(Some(Request::Execute(
+                        String::from_utf8_lossy(&payload[2..]).into_owned(),
+                    ))),
+                    b"q:" => Ok(Some(Request::Query(
+                        String::from_utf8_lossy(&payload[2..]).into_owned(),
+                    ))),
+                    other => Ok(Some(Request::UnknownPrefix {
+                        prefix: String::from_utf8_lossy(other).into_owned(),
+                        input: String::from_utf8_lossy(&payload[2..]).into_owned(),
+                    })),
+                };
+            }
+
+            // Starts with '$' but length is missing or non-numeric.
+            let line = src.split_to(crlf_pos + 2);
+            let raw = String::from_utf8_lossy(&line[..crlf_pos]).into_owned();
+            return Ok(Some(Request::Malformed(raw)));
+        }
+
+        // Control line (e.g. AUTH <password>\r\n) or malformed non-'$' input.
+        let Some(crlf_pos) = memmem::find(src, DELIM.as_bytes()) else {
+            if src.len() > MAX_CONTROL_LINE_LEN {
+                return Err(FrameError::FrameTooLarge);
+            }
+            return Ok(None);
+        };
+
+        let line = src.split_to(crlf_pos + 2);
+        let s = String::from_utf8_lossy(&line[..crlf_pos]);
+        let mut parts = s.split_ascii_whitespace();
+        if parts.next() == Some(AUTH)
+            && let Some(password) = parts.next()
+        {
+            return Ok(Some(Request::Auth(password.to_string())));
+        }
+
+        Ok(Some(Request::Malformed(s.into_owned())))
+    }
+
+    fn decode_eof(&mut self, buf: &mut BytesMut) -> std::result::Result<Option<Self::Item>, Self::Error> {
+        match self.decode(buf)? {
+            Some(frame) => Ok(Some(frame)),
+            None => {
+                // Clean EOF or client disconnected mid-frame: drop partial bytes cleanly.
+                buf.clear();
+                Ok(None)
+            }
+        }
+    }
+}
+
 pub struct TcpServer {
-    rt: Arc<Runtime>,
-    host_port: String,
-    tx_work: Arc<AsyncSender<WorkCmd>>,
+    listener: TcpListener,
+    base_conn: Connection,
     pass_hash: Arc<String>,
+    semaphore: Arc<Semaphore>,
 }
 
 impl TcpServer {
-    pub fn new(
-        rt: Arc<Runtime>,
-        host_port: String,
-        tx_work: Arc<AsyncSender<WorkCmd>>,
+    pub async fn bind(
+        host_port: &str,
+        base_conn: Connection,
         pass_hash: Arc<String>,
-    ) -> Self {
-        TcpServer {
-            rt,
-            host_port,
-            tx_work,
+        max_concurrent_queries: usize,
+    ) -> Result<Self> {
+        let listener = TcpListener::bind(host_port)
+            .await
+            .map_err(|e| anyhow!("failed to bind {host_port}: {e}"))?;
+        info!("listening from {}", listener.local_addr()?);
+
+        Ok(TcpServer {
+            listener,
+            base_conn,
             pass_hash,
-        }
+            semaphore: Arc::new(Semaphore::new(max_concurrent_queries.max(1))),
+        })
     }
 
-    pub fn run(&self) {
-        let rt = self.rt.clone();
-        let host_port = self.host_port.clone();
-        let tx_work = self.tx_work.clone();
-        let pass_hash = self.pass_hash.clone();
-        thread::spawn(move || {
-            rt.block_on(async {
-                let listen = TcpListener::bind(&host_port).await.unwrap();
-                info!("listening from {}", &host_port);
+    pub async fn run(self, shutdown: watch::Receiver<bool>) {
+        let base_conn = self.base_conn;
+        let pass_hash = self.pass_hash;
+        let semaphore = self.semaphore;
+        let listener = self.listener;
 
-                loop {
-                    let (stream, addr) = listen.accept().await.unwrap();
-                    info!(">>> connection opened ({})", addr);
+        run_accept_loop(
+            || listener.accept(),
+            shutdown,
+            move |(stream, addr)| {
+                let s_addr = addr.to_string();
+                info!(">>> connection opened ({})", s_addr);
 
-                    let s_addr = addr.to_string();
-                    let tx_work = tx_work.clone();
-                    let pass_hash = pass_hash.clone();
-                    let (read_half, write_half) = stream.into_split();
+                let conn = match base_conn.try_clone() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        error!("failed to clone DuckDB connection for {}: {}", s_addr, e);
+                        return;
+                    }
+                };
 
-                    rt.spawn(async move {
-                        let _ = handle_stream(read_half, Arc::new(Mutex::new(write_half)), tx_work, s_addr, pass_hash)
-                            .await;
-                    });
-                }
-            });
-        });
+                let pass_hash = pass_hash.clone();
+                let semaphore = semaphore.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = handle_stream(stream, conn, pass_hash, semaphore, s_addr.clone()).await {
+                        warn!("connection error ({}): {}", s_addr, e);
+                    }
+                });
+            },
+        )
+        .await;
     }
 }
 
-async fn handle_stream(
-    mut read_half: OwnedReadHalf,
-    write_half: Arc<Mutex<OwnedWriteHalf>>,
-    tx_work: Arc<AsyncSender<WorkCmd>>,
-    s_addr: String,
-    pass_hash: Arc<String>,
-) -> Result<()> {
-    let mut pass_ok: usize = 0;
+async fn run_accept_loop<T, F, Fut, H>(mut accept_fn: F, mut shutdown: watch::Receiver<bool>, mut on_accept: H)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = io::Result<T>>,
+    H: FnMut(T),
+{
+    let mut backoff_ms: u64 = 0;
+
     loop {
-        let start = Instant::now();
-        defer!(info!("handle_stream/iter took {:?}", start.elapsed()));
-
-        let mut offset = 0;
-        let mut len = 0;
-        let mut accum = Vec::new();
-        let mut buf = vec![0; 1024];
-        loop {
-            match read_half.read(&mut buf).await {
-                Err(_) => break,
-                Ok(n) => {
-                    if n == 0 {
-                        break;
+        if *shutdown.borrow() {
+            info!("accept loop shutting down");
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    info!("accept loop shutting down");
+                    break;
+                }
+            }
+            res = accept_fn() => {
+                match res {
+                    Ok(item) => {
+                        backoff_ms = 0;
+                        on_accept(item);
                     }
-
-                    let data = &buf[0..n];
-                    accum.extend_from_slice(data);
-
-                    let delim = memmem::find(&data, DELIM.as_bytes());
-                    if delim.is_some() && len < 1 {
-                        offset = delim.unwrap() + 2;
-                        let slen = &accum[1..delim.unwrap()];
-                        len = match str::from_utf8(slen) {
-                            Err(_) => 0,
-                            Ok(v) => v.parse::<usize>().unwrap_or(0),
-                        };
-                    }
-
-                    if ((len + offset) > 0) && accum.len() >= (len + offset) {
-                        break; // got all data
-                    }
-
-                    if n >= 2 && buf[n - 2] == DELIM.as_bytes()[0] && buf[n - 1] == DELIM.as_bytes()[1] {
-                        break; // end-of-stream
+                    Err(e) => {
+                        error!("accept failed: {}", e);
+                        backoff_ms = if backoff_ms == 0 { 5 } else { (backoff_ms * 2).min(200) };
+                        tokio::select! {
+                            biased;
+                            changed = shutdown.changed() => {
+                                if changed.is_err() || *shutdown.borrow() {
+                                    break;
+                                }
+                            }
+                            _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {}
+                        }
                     }
                 }
             }
         }
+    }
+}
 
-        if offset == 0 && len == 0 && accum.len() == 0 {
-            info!("<<< connection closed ({})", s_addr);
-            break;
-        }
+enum DbOp {
+    Execute(String),
+    Query(String),
+}
 
-        let (tx_wait, rx_wait) = async_channel::unbounded::<usize>();
+async fn handle_stream(
+    stream: TcpStream,
+    conn: Connection,
+    pass_hash: Arc<String>,
+    semaphore: Arc<Semaphore>,
+    s_addr: String,
+) -> Result<()> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut framed = FramedRead::new(read_half, FrameDecoder);
+    let mut authenticated = pass_hash.is_empty();
+    let mut conn_slot = Some(conn);
 
-        // "AUTH <password>\r\n"
-        if *pass_hash != "" && pass_ok == 0 {
-            info!("checking password...");
-            let auth = &accum[0..(accum.len() - DELIM.len())];
-            let s_auth = String::from_utf8_lossy(auth);
-            let split = s_auth.split_ascii_whitespace().collect::<Vec<&str>>();
-            if split.len() >= 2 {
-                let valid = verify(split[1], &pass_hash)?;
-                if split[0] == AUTH && valid {
-                    pass_ok = 1;
-                    tx_work
-                        .send(WorkCmd::ProtoWriteError {
-                            write_half: write_half.clone(),
-                            input: AUTH.to_string(),
-                            error: OK.to_string(),
-                            tx_wait,
-                        })
-                        .await?;
+    while let Some(frame_res) = framed.next().await {
+        let start = Instant::now();
+        defer!(info!("handle_stream/iter took {:?}", start.elapsed()));
 
-                    rx_wait.recv().await?;
+        let req = match frame_res {
+            Ok(r) => r,
+            Err(FrameError::FrameTooLarge) => {
+                warn!("frame exceeds maximum length, closing connection ({})", s_addr);
+                break;
+            }
+            Err(FrameError::Io(e)) => {
+                warn!("read error ({}): {}", s_addr, e);
+                break;
+            }
+        };
+
+        if !authenticated {
+            if let Request::Auth(password) = req {
+                info!("checking password...");
+                let hash = pass_hash.clone();
+                // Run expensive bcrypt verification on blocking pool without taking a query permit.
+                let valid = tokio::task::spawn_blocking(move || verify(&password, &hash)).await??;
+                if valid {
+                    authenticated = true;
+                    let bytes = encode_status_ipc(AUTH, OK)?;
+                    write_half.write_all(&bytes).await?;
                     info!("{} {}", AUTH, OK);
                     continue;
                 }
             }
 
-            tx_work
-                .send(WorkCmd::ProtoWriteError {
-                    write_half: write_half.clone(),
-                    input: AUTH.to_string(),
-                    error: "DENIED".to_string(),
-                    tx_wait,
-                })
-                .await?;
-
-            rx_wait.recv().await?;
+            let bytes = encode_status_ipc(AUTH, "DENIED")?;
+            let _ = write_half.write_all(&bytes).await;
             error!("auth failed, closing connection ({})", s_addr);
             break;
         }
 
-        let mut xfmt = 0;
-        if len == 0 {
-            xfmt += 1;
-        }
-
-        if (len + offset) >= accum.len() {
-            xfmt += 1;
-        }
-
-        // For valid commands, len should be > 0 (other than AUTH).
-        if xfmt > 0 {
-            let input = &accum[0..(accum.len() - DELIM.len())];
-            let s_input = String::from_utf8_lossy(input);
-            tx_work
-                .send(WorkCmd::ProtoWriteError {
-                    write_half: write_half.clone(),
-                    input: s_input.to_string(),
-                    error: "INVALID INPUT".to_string(),
-                    tx_wait,
-                })
-                .await?;
-
-            rx_wait.recv().await?;
-            continue;
-        }
-
-        let line = &accum[(offset + 2)..(len + offset)];
-        let s_line = String::from_utf8_lossy(line);
-        info!("payload={:?}", s_line);
-
-        match &accum[0] {
-            b'$' => match &accum[offset..(offset + 2)] {
-                b"x:" => {
-                    tx_work
-                        .send(WorkCmd::ProtoDuckExecute {
-                            write_half: write_half.clone(),
-                            query: s_line.to_string(),
-                            tx_wait,
-                        })
-                        .await?;
-
-                    rx_wait.recv().await?;
-                    continue;
-                }
-                b"q:" => {
-                    tx_work
-                        .send(WorkCmd::ProtoDuckQuery {
-                            write_half: write_half.clone(),
-                            query: s_line.to_string(),
-                            tx_wait,
-                        })
-                        .await?;
-
-                    rx_wait.recv().await?;
-                    continue;
-                }
-                _ => {
-                    let pfx = String::from_utf8_lossy(&accum[offset..(offset + 2)]);
-                    let mut err = String::new();
-                    write!(&mut err, "Unknown prefix [{pfx}]")?;
-                    tx_work
-                        .send(WorkCmd::ProtoWriteError {
-                            write_half: write_half.clone(),
-                            input: s_line.to_string(),
-                            error: err,
-                            tx_wait,
-                        })
-                        .await?;
-
-                    rx_wait.recv().await?;
-                    continue;
-                }
-            },
-            _ => {
-                let cmd = String::from(accum[0] as char);
-                let mut err = String::new();
-                write!(&mut err, "Unknown command [{cmd}]")?;
-                tx_work
-                    .send(WorkCmd::ProtoWriteError {
-                        write_half: write_half.clone(),
-                        input: s_line.to_string(),
-                        error: err,
-                        tx_wait,
-                    })
-                    .await?;
-
-                rx_wait.recv().await?;
+        let op = match req {
+            Request::Execute(sql) => {
+                info!("payload={:?}", sql);
+                DbOp::Execute(sql)
+            }
+            Request::Query(sql) => {
+                info!("payload={:?}", sql);
+                DbOp::Query(sql)
+            }
+            Request::UnknownPrefix { prefix, input } => {
+                let err = format!("Unknown prefix [{prefix}]");
+                let bytes = encode_status_ipc(&input, &err)?;
+                write_half.write_all(&bytes).await?;
                 continue;
             }
+            Request::Malformed(input) => {
+                let bytes = encode_status_ipc(&input, "INVALID INPUT")?;
+                write_half.write_all(&bytes).await?;
+                continue;
+            }
+            Request::Auth(_) => {
+                let bytes = encode_status_ipc(AUTH, "INVALID INPUT")?;
+                write_half.write_all(&bytes).await?;
+                continue;
+            }
+        };
+
+        let permit = semaphore.clone().acquire_owned().await?;
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(RESPONSE_CHANNEL_CAP);
+        let conn = conn_slot.take().expect("connection present between statements");
+
+        let join = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let res = match op {
+                DbOp::Execute(sql) => proto_duck_execute(&conn, sql, &tx),
+                DbOp::Query(sql) => proto_duck_query(&conn, sql, &tx),
+            };
+            drop(tx);
+            (conn, res)
+        });
+
+        let mut write_failed = false;
+        while let Some(chunk) = rx.recv().await {
+            if let Err(e) = write_half.write_all(&chunk).await {
+                warn!("write failed ({}): {}", s_addr, e);
+                write_failed = true;
+                break;
+            }
         }
+        drop(rx);
+
+        if write_failed {
+            // Client disconnected mid-result; blocking task sees closed channel on next batch.
+            break;
+        }
+
+        let (conn, res) = join.await?;
+        if let Err(e) = res {
+            warn!("database execution error ({}): {}", s_addr, e);
+        }
+        conn_slot = Some(conn);
     }
 
+    info!("<<< connection closed ({})", s_addr);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn decoder_handles_split_frames_and_trailing_bytes() {
+        let mut decoder = FrameDecoder;
+        let mut buf = BytesMut::from(&b"$12\r\nq:SELE"[..]);
+        assert!(decoder.decode(&mut buf).unwrap().is_none());
+
+        buf.extend_from_slice(b"CT 10;\r\n$15\r\nx:DROP");
+        let first = decoder.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(first, Request::Query("SELECT 10;".to_string()));
+
+        // Partial second frame remains buffered
+        assert!(decoder.decode(&mut buf).unwrap().is_none());
+        assert_eq!(&buf[..], b"$15\r\nx:DROP");
+
+        buf.extend_from_slice(b" TABLE t;\r\n");
+        let second = decoder.decode(&mut buf).unwrap().unwrap();
+        assert_eq!(second, Request::Execute("DROP TABLE t;".to_string()));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn decoder_handles_two_frames_in_one_buffer() {
+        let mut decoder = FrameDecoder;
+        let mut buf = BytesMut::from(&b"$11\r\nq:SELECT 1;\r\n$11\r\nq:SELECT 2;\r\n"[..]);
+
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap(),
+            Some(Request::Query("SELECT 1;".to_string()))
+        );
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap(),
+            Some(Request::Query("SELECT 2;".to_string()))
+        );
+        assert_eq!(decoder.decode(&mut buf).unwrap(), None);
+    }
+
+    #[test]
+    fn decoder_handles_embedded_crlf_and_unknown_prefix() {
+        let mut decoder = FrameDecoder;
+        let payload = "q:SELECT\r\n1\r\nAS a;";
+        let frame = format!("${}\r\n{}\r\n", payload.len(), payload);
+        let mut buf = BytesMut::from(frame.as_bytes());
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap(),
+            Some(Request::Query("SELECT\r\n1\r\nAS a;".to_string()))
+        );
+
+        let mut buf = BytesMut::from(&b"$11\r\nz:SELECT 1;\r\n"[..]);
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap(),
+            Some(Request::UnknownPrefix {
+                prefix: "z:".to_string(),
+                input: "SELECT 1;".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn decoder_rejects_oversized_length_without_reserving() {
+        let mut decoder = FrameDecoder;
+        let mut buf = BytesMut::from(format!("${}\r\n", MAX_FRAME_LEN + 1).as_bytes());
+        let cap_before = buf.capacity();
+        let err = decoder.decode(&mut buf).unwrap_err();
+        assert!(matches!(err, FrameError::FrameTooLarge));
+        assert_eq!(buf.capacity(), cap_before);
+
+        // Also test overflow digits
+        let mut buf = BytesMut::from(&b"$999999999999999999999999999999\r\n"[..]);
+        let err = decoder.decode(&mut buf).unwrap_err();
+        assert!(matches!(err, FrameError::FrameTooLarge));
+    }
+
+    #[test]
+    fn decoder_handles_auth_and_malformed_lines() {
+        let mut decoder = FrameDecoder;
+        let mut buf = BytesMut::from(&b"AUTH mypass\r\nGARBAGE\r\n$abc\r\n"[..]);
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap(),
+            Some(Request::Auth("mypass".to_string()))
+        );
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap(),
+            Some(Request::Malformed("GARBAGE".to_string()))
+        );
+        assert_eq!(
+            decoder.decode(&mut buf).unwrap(),
+            Some(Request::Malformed("$abc".to_string()))
+        );
+    }
+
+    #[tokio::test]
+    async fn accept_loop_survives_induced_errors() {
+        let (tx, rx) = watch::channel(false);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let accepted = Arc::new(AtomicUsize::new(0));
+
+        let attempts_c = attempts.clone();
+        let accepted_c = accepted.clone();
+        let tx_c = tx.clone();
+
+        run_accept_loop(
+            move || {
+                let n = attempts_c.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if n < 2 {
+                        Err(io::Error::other("simulated EMFILE"))
+                    } else {
+                        Ok(n)
+                    }
+                }
+            },
+            rx,
+            move |_item| {
+                accepted_c.fetch_add(1, Ordering::SeqCst);
+                let _ = tx_c.send(true);
+            },
+        )
+        .await;
+
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    }
 }
