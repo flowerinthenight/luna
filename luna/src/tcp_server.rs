@@ -184,6 +184,7 @@ pub struct TcpServer {
     base_conn: Connection,
     pass_hash: Arc<String>,
     semaphore: Arc<Semaphore>,
+    query_timeout: Option<Duration>,
 }
 
 impl TcpServer {
@@ -192,6 +193,7 @@ impl TcpServer {
         base_conn: Connection,
         pass_hash: Arc<String>,
         max_concurrent_queries: usize,
+        query_timeout: Option<Duration>,
     ) -> Result<Self> {
         let listener = TcpListener::bind(host_port)
             .await
@@ -203,6 +205,7 @@ impl TcpServer {
             base_conn,
             pass_hash,
             semaphore: Arc::new(Semaphore::new(max_concurrent_queries.max(1))),
+            query_timeout,
         })
     }
 
@@ -211,6 +214,7 @@ impl TcpServer {
         let pass_hash = self.pass_hash;
         let semaphore = self.semaphore;
         let listener = self.listener;
+        let query_timeout = self.query_timeout;
 
         run_accept_loop(
             || listener.accept(),
@@ -230,7 +234,9 @@ impl TcpServer {
                 let pass_hash = pass_hash.clone();
                 let semaphore = semaphore.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_stream(stream, conn, pass_hash, semaphore, s_addr.clone()).await {
+                    if let Err(e) =
+                        handle_stream(stream, conn, pass_hash, semaphore, query_timeout, s_addr.clone()).await
+                    {
                         warn!("connection error ({}): {}", s_addr, e);
                     }
                 });
@@ -296,14 +302,24 @@ async fn handle_stream(
     conn: Connection,
     pass_hash: Arc<String>,
     semaphore: Arc<Semaphore>,
+    query_timeout: Option<Duration>,
     s_addr: String,
 ) -> Result<()> {
     let (read_half, mut write_half) = stream.into_split();
     let mut framed = FramedRead::new(read_half, FrameDecoder);
     let mut authenticated = pass_hash.is_empty();
     let mut conn_slot = Some(conn);
+    let mut pending_req: Option<std::result::Result<Request, FrameError>> = None;
 
-    while let Some(frame_res) = framed.next().await {
+    loop {
+        let frame_res = match pending_req.take() {
+            Some(item) => item,
+            None => match framed.next().await {
+                Some(item) => item,
+                None => break,
+            },
+        };
+
         let start = Instant::now();
         defer!(info!("handle_stream/iter took {:?}", start.elapsed()));
 
@@ -370,6 +386,10 @@ async fn handle_stream(
         let permit = semaphore.clone().acquire_owned().await?;
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(RESPONSE_CHANNEL_CAP);
         let conn = conn_slot.take().expect("connection present between statements");
+        let interrupt_handle = conn.interrupt_handle();
+        let sql_for_timeout = match &op {
+            DbOp::Execute(sql) | DbOp::Query(sql) => sql.clone(),
+        };
 
         let join = tokio::task::spawn_blocking(move || {
             let _permit = permit;
@@ -381,26 +401,97 @@ async fn handle_stream(
             (conn, res)
         });
 
-        let mut write_failed = false;
-        while let Some(chunk) = rx.recv().await {
-            if let Err(e) = write_half.write_all(&chunk).await {
-                warn!("write failed ({}): {}", s_addr, e);
-                write_failed = true;
-                break;
+        let timeout_fut = async {
+            match query_timeout {
+                Some(dur) => tokio::time::sleep(dur).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::pin!(timeout_fut);
+
+        let mut bytes_written: usize = 0;
+        let mut disconnected = false;
+        let mut timed_out = false;
+
+        loop {
+            tokio::select! {
+                maybe_chunk = rx.recv() => {
+                    match maybe_chunk {
+                        Some(chunk) => {
+                            if let Err(e) = write_half.write_all(&chunk).await {
+                                warn!("write failed ({}): {}", s_addr, e);
+                                interrupt_handle.interrupt();
+                                disconnected = true;
+                                break;
+                            }
+                            bytes_written += chunk.len();
+                        }
+                        None => break,
+                    }
+                }
+                _ = &mut timeout_fut => {
+                    warn!(
+                        "query timed out after {:?} ({}), interrupting",
+                        query_timeout.unwrap_or_default(),
+                        s_addr
+                    );
+                    interrupt_handle.interrupt();
+                    timed_out = true;
+                    break;
+                }
+                maybe_next = framed.next(), if pending_req.is_none() => {
+                    match maybe_next {
+                        None => {
+                            info!("client disconnected mid-query ({}), interrupting", s_addr);
+                            interrupt_handle.interrupt();
+                            disconnected = true;
+                            break;
+                        }
+                        Some(Err(FrameError::Io(e))) => {
+                            warn!("read error mid-query ({}): {}, interrupting", s_addr, e);
+                            interrupt_handle.interrupt();
+                            disconnected = true;
+                            break;
+                        }
+                        Some(other) => {
+                            // Preserve one pipelined frame (or FrameTooLarge error) for FIFO handling.
+                            pending_req = Some(other);
+                        }
+                    }
+                }
             }
         }
         drop(rx);
 
-        if write_failed {
-            // Client disconnected mid-result; blocking task sees closed channel on next batch.
+        if disconnected {
+            // Let the blocking task finish unwinding DuckDB and drop `_permit`.
             break;
         }
 
         let (conn, res) = join.await?;
+        conn_slot = Some(conn);
+
+        if timed_out {
+            let secs = query_timeout.map(|d| d.as_secs()).unwrap_or_default();
+            if bytes_written == 0 {
+                let err_msg = format!("query timed out after {secs}s");
+                let bytes = encode_status_ipc(&sql_for_timeout, &err_msg)?;
+                if let Err(e) = write_half.write_all(&bytes).await {
+                    warn!("write failed after timeout ({}): {}", s_addr, e);
+                    break;
+                }
+                continue;
+            }
+            warn!(
+                "query timed out mid-stream after {secs}s ({}), closing connection",
+                s_addr
+            );
+            break;
+        }
+
         if let Err(e) = res {
             warn!("database execution error ({}): {}", s_addr, e);
         }
-        conn_slot = Some(conn);
     }
 
     info!("<<< connection closed ({})", s_addr);

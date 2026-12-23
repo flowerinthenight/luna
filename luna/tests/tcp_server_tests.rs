@@ -714,3 +714,105 @@ async fn s3_credential_chain_creates_default_secret() {
     drop(server);
     let _ = std::fs::remove_dir_all(&ext_dir);
 }
+
+const SLOW_CPU_QUERY: &str = "SELECT COUNT(*) FROM range(50000) a, range(50000) b WHERE (a.range + b.range) % 7 = 0;";
+
+#[tokio::test]
+async fn query_timeout_interrupts_slow_query_and_keeps_connection_usable() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_luna"))
+        .arg("--query-timeout")
+        .arg("0")
+        .output()
+        .expect("run luna with zero query timeout");
+    assert!(!out.status.success(), "--query-timeout 0 must exit non-zero");
+
+    let server = TestServer::spawn(&["--query-timeout", "1"])
+        .await
+        .expect("spawn server with query timeout");
+    let mut client = server.connect().await.expect("connect");
+
+    let batches = timeout(Duration::from_secs(5), client.query(SLOW_CPU_QUERY))
+        .await
+        .expect("timed-out query must return promptly")
+        .expect("read timeout response");
+    let (_, err) = extract_status(&batches).expect("timeout status batch");
+    assert!(
+        err.contains("timed out") && err.contains("1s"),
+        "expected timeout error mentioning 1s, got: {err}"
+    );
+
+    let follow_up = client.query("SELECT 1;").await.expect("follow-up query");
+    let col = follow_up[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("Int32Array");
+    assert_eq!(col.value(0), 1);
+}
+
+#[tokio::test]
+async fn query_timeout_allows_fast_query() {
+    let server = TestServer::spawn(&["--query-timeout", "5"])
+        .await
+        .expect("spawn server with query timeout");
+    let mut client = server.connect().await.expect("connect");
+
+    let batches = client.query("SELECT 42 AS v;").await.expect("fast query");
+    let col = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("Int32Array");
+    assert_eq!(col.value(0), 42);
+}
+
+#[tokio::test]
+async fn client_disconnect_interrupts_query_and_releases_concurrency_slot() {
+    let server = TestServer::spawn(&["--max-concurrent-queries", "1"])
+        .await
+        .expect("spawn server");
+    let mut client_a = server.connect().await.expect("connect client a");
+    let mut client_b = server.connect().await.expect("connect client b");
+
+    client_a
+        .send_frame(&format!("q:{SLOW_CPU_QUERY}"))
+        .await
+        .expect("send slow query");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(client_a);
+
+    let batches = timeout(Duration::from_secs(3), client_b.query("SELECT 1;"))
+        .await
+        .expect("client b must acquire released slot promptly")
+        .expect("client b query");
+    let col = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("Int32Array");
+    assert_eq!(col.value(0), 1);
+}
+
+#[tokio::test]
+async fn pipelined_requests_preserved_during_disconnect_monitoring() {
+    let server = TestServer::spawn(&[]).await.expect("spawn server");
+    let mut client = server.connect().await.expect("connect");
+
+    client
+        .send_frame("q:SELECT COUNT(*) AS n FROM range(5000000);")
+        .await
+        .expect("send slow query a");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    client
+        .send_frame("q:SELECT 999 AS n;")
+        .await
+        .expect("send fast query b");
+
+    let b1 = client.read_ipc_stream().await.expect("response a");
+    let b2 = client.read_ipc_stream().await.expect("response b");
+
+    let c1 = b1[0].column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+    let c2 = b2[0].column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(c1.value(0), 5_000_000);
+    assert_eq!(c2.value(0), 999);
+}

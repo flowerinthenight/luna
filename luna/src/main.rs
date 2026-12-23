@@ -117,11 +117,14 @@ fn main() -> Result<()> {
         pass_hash = hash(args.passwd, 4)?;
     }
 
+    let query_timeout = args.query_timeout.map(|secs| Duration::from_secs(secs as u64));
+
     let server = rt.block_on(TcpServer::bind(
         &args.api_host_port,
         base_conn,
         Arc::new(pass_hash),
         max_concurrent_queries,
+        query_timeout,
     ))?;
 
     rt.block_on(server.run(shutdown_rx));
@@ -349,6 +352,7 @@ mod tests {
             hedge_lockname: "luna".to_string(),
             passwd: "?".to_string(),
             max_concurrent_queries: 1,
+            query_timeout: None,
             memory_limit: None,
             temp_directory: None,
             max_temp_directory_size: None,

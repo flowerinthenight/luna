@@ -164,6 +164,7 @@ The `AUTH` command is sent unencrypted. It does not protect against an attacker 
 | `--db-home-dir` | `/tmp` | DuckDB home directory. |
 | `--passwd` | `?` (disabled) | Require per-connection `AUTH <password>` when set. |
 | `--max-concurrent-queries` | host CPU count | Maximum number of statements executing against DuckDB concurrently. Requests above the limit wait in FIFO order. |
+| `--query-timeout` | none | Optional per-statement execution timeout in seconds. Timed-out statements are interrupted and return an error while keeping the connection open if no result bytes have been sent yet. |
 | `--memory-limit` | DuckDB default | Optional DuckDB memory limit (for example, `64GB`, `512MiB`, or `80%`). |
 | `--temp-directory` | DuckDB default | Optional filesystem directory for DuckDB out-of-core disk spilling. Created if missing and probed for writability at startup. |
 | `--max-temp-directory-size` | DuckDB default | Optional cap on DuckDB disk spill usage (for example, `200GB` or `10GiB`). |

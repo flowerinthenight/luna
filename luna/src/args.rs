@@ -44,6 +44,10 @@ pub struct Args {
     #[arg(long, default_value_t = num_cpus::get(), value_parser = parse_positive_usize)]
     pub max_concurrent_queries: usize,
 
+    /// Optional per-statement execution timeout in seconds
+    #[arg(long, value_parser = parse_positive_usize)]
+    pub query_timeout: Option<usize>,
+
     /// Optional DuckDB memory limit (e.g., 64GB, 512MiB, or 80%)
     #[arg(long)]
     pub memory_limit: Option<String>,
