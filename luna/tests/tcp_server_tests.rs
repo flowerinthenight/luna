@@ -542,3 +542,175 @@ async fn startup_logs_effective_duckdb_resource_settings() {
         );
     }
 }
+
+#[tokio::test]
+async fn offline_extensions_missing_extension_exits_nonzero_before_bind() {
+    let empty_dir = std::env::temp_dir().join(format!("luna-it-offline-empty-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&empty_dir);
+    std::fs::create_dir_all(&empty_dir).expect("create empty ext dir");
+    let empty_dir_str = empty_dir.to_str().unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_luna"))
+        .arg("--api-host-port")
+        .arg("127.0.0.1:0")
+        .arg("--db-home-dir")
+        .arg(empty_dir_str)
+        .arg("--offline-extensions")
+        .arg("--extension-directory")
+        .arg(empty_dir_str)
+        .arg("--extensions")
+        .arg("httpfs")
+        .env("RUST_LOG", "info")
+        .output()
+        .expect("run luna in offline mode");
+
+    let _ = std::fs::remove_dir_all(&empty_dir);
+
+    assert!(
+        !out.status.success(),
+        "expected non-zero exit when extension is missing in offline mode"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("httpfs"),
+        "expected missing extension name in stderr, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("listening from"),
+        "must not bind TCP listener; stderr:\n{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn init_sql_runs_before_accepting_clients_and_aborts_on_error() {
+    let dir = std::env::temp_dir().join(format!("luna-it-init-sql-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create init sql dir");
+
+    let good_sql = dir.join("good.sql");
+    std::fs::write(
+        &good_sql,
+        "CREATE TABLE boot_items (id INTEGER, state VARCHAR);\nINSERT INTO boot_items VALUES (1, 'ready');\n",
+    )
+    .expect("write good init sql");
+
+    let server = TestServer::spawn(&["--init-sql", good_sql.to_str().unwrap()])
+        .await
+        .expect("spawn server with init sql");
+    let mut client = server.connect().await.expect("connect");
+    let batches = client
+        .query("SELECT id, state FROM boot_items;")
+        .await
+        .expect("query boot_items");
+    assert_eq!(batches.len(), 1);
+    let ids = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("Int32Array");
+    let states = batches[0]
+        .column(1)
+        .as_any()
+        .downcast_ref::<StringArray>()
+        .expect("StringArray");
+    assert_eq!(ids.len(), 1);
+    assert_eq!(ids.value(0), 1);
+    assert_eq!(states.value(0), "ready");
+    drop(client);
+    drop(server);
+
+    let home_dir = common::db_home_dir().await.expect("db home dir");
+    let missing_sql = dir.join("does-not-exist.sql");
+    let bad_sql = dir.join("bad.sql");
+    std::fs::write(&bad_sql, "SELECT * FROM no_such_table_for_init;").expect("write bad init sql");
+
+    for (label, path) in [("missing init-sql", &missing_sql), ("invalid init-sql", &bad_sql)] {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_luna"))
+            .arg("--api-host-port")
+            .arg("127.0.0.1:0")
+            .arg("--db-home-dir")
+            .arg(home_dir)
+            .arg("--init-sql")
+            .arg(path)
+            .env("RUST_LOG", "info")
+            .output()
+            .expect("run luna with bad init sql");
+
+        assert!(!out.status.success(), "{label}: expected non-zero exit");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("listening from"),
+            "{label}: must not bind TCP listener; stderr:\n{stderr}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn s3_credential_chain_creates_default_secret() {
+    let ext_dir = std::env::temp_dir().join(format!("luna-it-s3-ext-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ext_dir);
+    std::fs::create_dir_all(&ext_dir).expect("create s3 ext dir");
+    let ext_dir_str = ext_dir.to_str().unwrap().to_string();
+
+    // Pre-install httpfs and aws outside TestServer::spawn's 5s startup timeout.
+    let preinstall_dir = ext_dir_str.clone();
+    tokio::task::spawn_blocking(move || {
+        let cfg = duckdb::Config::default()
+            .with("extension_directory", &preinstall_dir)
+            .expect("set extension_directory");
+        let conn = duckdb::Connection::open_in_memory_with_flags(cfg).expect("open duckdb");
+        conn.execute("INSTALL httpfs;", duckdb::params![])
+            .expect("install httpfs");
+        conn.execute("INSTALL aws;", duckdb::params![]).expect("install aws");
+    })
+    .await
+    .expect("preinstall task");
+
+    let server = TestServer::spawn(&[
+        "--extensions",
+        "httpfs,aws",
+        "--extension-directory",
+        &ext_dir_str,
+        "--s3-credential-chain",
+        "--s3-region",
+        "ap-southeast-5",
+    ])
+    .await
+    .expect("spawn server with s3 credential chain");
+
+    let mut client = server.connect().await.expect("connect");
+    let batches = client
+        .query(
+            "SELECT name, type, provider, CAST(secret_string AS VARCHAR) \
+             FROM duckdb_secrets() \
+             WHERE name = 'luna_s3_default';",
+        )
+        .await
+        .expect("query duckdb_secrets");
+
+    assert_eq!(batches.len(), 1);
+    let get_str = |col: usize| {
+        batches[0]
+            .column(col)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray")
+            .value(0)
+            .to_string()
+    };
+
+    assert_eq!(get_str(0), "luna_s3_default");
+    assert_eq!(get_str(1), "s3");
+    assert_eq!(get_str(2), "credential_chain");
+    assert!(
+        get_str(3).contains("ap-southeast-5"),
+        "expected region in secret_string, got: {}",
+        get_str(3)
+    );
+
+    drop(client);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&ext_dir);
+}

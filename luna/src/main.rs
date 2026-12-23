@@ -45,6 +45,9 @@ fn main() -> Result<()> {
         args.api_host_port, args.node_id, args.hedge_db, args.hedge_table, args.hedge_lockname, max_concurrent_queries,
     );
 
+    let extensions = parse_extensions(&args.extensions, args.s3_credential_chain)?;
+    let s3_region = validate_s3_config(args.s3_credential_chain, args.s3_region.as_deref())?;
+
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     ctrlc::set_handler(move || {
         let _ = shutdown_tx.send(true);
@@ -55,6 +58,28 @@ fn main() -> Result<()> {
         .map_err(|e| anyhow!("failed to open DuckDB with configured settings: {e}"))?;
     set_home_directory(&base_conn, &args.db_home_dir)?;
     log_duckdb_settings(&base_conn)?;
+
+    load_extensions(&base_conn, &extensions, args.offline_extensions)?;
+    info!(
+        "duckdb extensions loaded: {:?} (offline={})",
+        extensions, args.offline_extensions
+    );
+
+    if args.s3_credential_chain {
+        let secret_sql = build_s3_secret_sql(s3_region.as_deref());
+        base_conn
+            .execute(&secret_sql, params![])
+            .map_err(|e| anyhow!("failed to create S3 credential_chain secret: {e}"))?;
+        info!(
+            "configured S3 credential_chain secret luna_s3_default (region={:?})",
+            s3_region
+        );
+    }
+
+    if let Some(ref init_sql_path) = args.init_sql {
+        run_init_sql(&base_conn, init_sql_path)?;
+        info!("executed init SQL from '{init_sql_path}'");
+    }
 
     let mut op = vec![];
     if args.hedge_db != "?" {
@@ -86,9 +111,6 @@ fn main() -> Result<()> {
         .max_blocking_threads(max_concurrent_queries + BLOCKING_POOL_HEADROOM)
         .enable_all()
         .build()?;
-
-    base_conn.execute("INSTALL httpfs;", params![])?;
-    base_conn.execute("LOAD httpfs;", params![])?;
 
     let mut pass_hash = String::new();
     if args.passwd != "?" {
@@ -172,7 +194,105 @@ fn build_duckdb_config(args: &Args) -> Result<Config> {
         cfg = cfg.with("threads", threads.to_string())?;
     }
 
+    if let Some(ref ext_dir) = args.extension_directory {
+        if ext_dir.trim().is_empty() {
+            bail!("--extension-directory cannot be empty");
+        }
+        cfg = cfg.with("extension_directory", ext_dir)?;
+    }
+
+    if args.offline_extensions {
+        cfg = cfg.with("autoinstall_known_extensions", "false")?;
+    }
+
     Ok(cfg)
+}
+
+/// Parses and deduplicates a comma-separated DuckDB extension list while
+/// rejecting empty entries and unsafe identifier characters. When
+/// `s3_credential_chain` is true, `httpfs` and `aws` are appended if absent.
+fn parse_extensions(raw: &str, s3_credential_chain: bool) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let ext = part.trim();
+        if ext.is_empty() {
+            bail!("--extensions contains an empty extension name");
+        }
+        if !ext.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            bail!("invalid extension name '{ext}': only ASCII letters, digits, and underscores are allowed");
+        }
+        if !out.iter().any(|existing: &String| existing == ext) {
+            out.push(ext.to_string());
+        }
+    }
+
+    if s3_credential_chain {
+        for required in ["httpfs", "aws"] {
+            if !out.iter().any(|existing| existing == required) {
+                out.push(required.to_string());
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Validates `--s3-region` against `--s3-credential-chain` and ensures region
+/// values contain only ASCII letters, digits, and hyphens.
+fn validate_s3_config(s3_credential_chain: bool, s3_region: Option<&str>) -> Result<Option<String>> {
+    if !s3_credential_chain {
+        if s3_region.is_some() {
+            bail!("--s3-region requires --s3-credential-chain");
+        }
+        return Ok(None);
+    }
+
+    match s3_region {
+        None => Ok(None),
+        Some(region) => {
+            if region.is_empty() || !region.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+                bail!("invalid --s3-region '{region}': only ASCII letters, digits, and hyphens are allowed");
+            }
+            Ok(Some(region.to_string()))
+        }
+    }
+}
+
+/// Builds the SQL statement creating the database-wide default S3 secret backed
+/// by DuckDB's AWS `credential_chain` provider. Uses `REFRESH 'auto'` for
+/// rotating IAM credentials and `VALIDATION 'none'` so startup succeeds even
+/// when credentials are not yet active or reachable at boot time.
+fn build_s3_secret_sql(region: Option<&str>) -> String {
+    match region {
+        Some(r) => format!(
+            "CREATE OR REPLACE SECRET luna_s3_default (TYPE s3, PROVIDER credential_chain, REFRESH 'auto', VALIDATION 'none', REGION '{r}');"
+        ),
+        None => "CREATE OR REPLACE SECRET luna_s3_default (TYPE s3, PROVIDER credential_chain, REFRESH 'auto', VALIDATION 'none');".to_string(),
+    }
+}
+
+/// Installs (unless `offline` is true) and loads each configured DuckDB extension.
+fn load_extensions(conn: &Connection, extensions: &[String], offline: bool) -> Result<()> {
+    for ext in extensions {
+        if !offline {
+            conn.execute(&format!("INSTALL {ext};"), params![])
+                .map_err(|e| anyhow!("failed to install DuckDB extension '{ext}': {e}"))?;
+        }
+        conn.execute(&format!("LOAD {ext};"), params![])
+            .map_err(|e| anyhow!("failed to load DuckDB extension '{ext}': {e}"))?;
+    }
+    Ok(())
+}
+
+/// Reads a SQL script from disk and runs it against `conn` as a single batch.
+fn run_init_sql(conn: &Connection, path: &str) -> Result<()> {
+    if path.trim().is_empty() {
+        bail!("--init-sql path cannot be empty");
+    }
+    let sql = fs::read_to_string(path).map_err(|e| anyhow!("failed to read --init-sql file '{path}': {e}"))?;
+    conn.execute_batch(&sql)
+        .map_err(|e| anyhow!("failed to execute --init-sql file '{path}': {e}"))?;
+    Ok(())
 }
 
 /// Applies `--db-home-dir` via `SET home_directory` with single-quote escaping.
@@ -233,6 +353,12 @@ mod tests {
             temp_directory: None,
             max_temp_directory_size: None,
             duckdb_threads: None,
+            extensions: "httpfs".to_string(),
+            extension_directory: None,
+            offline_extensions: false,
+            init_sql: None,
+            s3_credential_chain: false,
+            s3_region: None,
             scratch: "?".to_string(),
         }
     }
@@ -354,5 +480,175 @@ mod tests {
             msg.contains("temp") || msg.contains("size") || msg.contains("number") || msg.contains("parse"),
             "unexpected error for invalid max_temp_directory_size: {err}"
         );
+    }
+
+    #[test]
+    fn parse_extensions_validates_deduplicates_and_adds_s3_defaults() {
+        assert_eq!(parse_extensions("httpfs", false).unwrap(), vec!["httpfs"]);
+        assert_eq!(
+            parse_extensions(" httpfs , parquet , httpfs , my_ext2 ", false).unwrap(),
+            vec!["httpfs", "parquet", "my_ext2"]
+        );
+        assert_eq!(
+            parse_extensions("parquet", true).unwrap(),
+            vec!["parquet", "httpfs", "aws"]
+        );
+        assert_eq!(
+            parse_extensions("aws,parquet", true).unwrap(),
+            vec!["aws", "parquet", "httpfs"]
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "httpfs,",
+            ",httpfs",
+            "httpfs, ,aws",
+            "http fs",
+            "httpfs;DROP",
+            "http'fs",
+            "http-fs",
+        ] {
+            let err = parse_extensions(bad, false).expect_err(&format!("expected error for {bad:?}"));
+            assert!(
+                err.to_string().contains("extension"),
+                "unexpected error for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_s3_config_enforces_flag_pairing_and_region_charset() {
+        assert_eq!(validate_s3_config(false, None).unwrap(), None);
+        assert_eq!(validate_s3_config(true, None).unwrap(), None);
+        assert_eq!(
+            validate_s3_config(true, Some("ap-southeast-5")).unwrap(),
+            Some("ap-southeast-5".to_string())
+        );
+
+        let err = validate_s3_config(false, Some("ap-southeast-5")).unwrap_err();
+        assert!(
+            err.to_string().contains("--s3-credential-chain"),
+            "unexpected err: {err}"
+        );
+
+        for bad in [
+            "",
+            "ap_southeast_5",
+            "ap-southeast-5; DROP",
+            "ap-southeast-5 ",
+            "us'east-1",
+        ] {
+            let err = validate_s3_config(true, Some(bad)).expect_err(&format!("expected error for {bad:?}"));
+            assert!(
+                err.to_string().contains("--s3-region"),
+                "unexpected err for {bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_s3_secret_sql_formats_with_and_without_region() {
+        assert_eq!(
+            build_s3_secret_sql(None),
+            "CREATE OR REPLACE SECRET luna_s3_default (TYPE s3, PROVIDER credential_chain, REFRESH 'auto', VALIDATION 'none');"
+        );
+        assert_eq!(
+            build_s3_secret_sql(Some("ap-southeast-5")),
+            "CREATE OR REPLACE SECRET luna_s3_default (TYPE s3, PROVIDER credential_chain, REFRESH 'auto', VALIDATION 'none', REGION 'ap-southeast-5');"
+        );
+    }
+
+    #[test]
+    fn build_duckdb_config_sets_extension_directory_and_offline_mode() {
+        let ext_dir = unique_test_path("ext-dir");
+        fs::create_dir_all(&ext_dir).expect("create ext dir");
+
+        let mut args = base_args();
+        args.extension_directory = Some(ext_dir.to_str().unwrap().to_string());
+        args.offline_extensions = true;
+
+        let cfg = build_duckdb_config(&args).expect("build config");
+        let conn = Connection::open_in_memory_with_flags(cfg).expect("open db");
+
+        let (got_dir, autoinstall): (String, String) = conn
+            .query_row(
+                "SELECT CAST(current_setting('extension_directory') AS VARCHAR), \
+                        CAST(current_setting('autoinstall_known_extensions') AS VARCHAR);",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("query extension settings");
+
+        assert_eq!(got_dir, ext_dir.to_str().unwrap());
+        assert_eq!(autoinstall, "false");
+
+        let _ = fs::remove_dir_all(&ext_dir);
+    }
+
+    #[test]
+    fn build_duckdb_config_rejects_empty_extension_directory() {
+        let mut args = base_args();
+        args.extension_directory = Some("   ".to_string());
+        let err = build_duckdb_config(&args).err().expect("expected error");
+        assert!(
+            err.to_string().contains("--extension-directory"),
+            "unexpected err: {err}"
+        );
+    }
+
+    #[test]
+    fn load_extensions_offline_fails_on_missing_extension() {
+        let ext_dir = unique_test_path("ext-empty");
+        fs::create_dir_all(&ext_dir).expect("create empty ext dir");
+
+        let mut args = base_args();
+        args.extension_directory = Some(ext_dir.to_str().unwrap().to_string());
+        args.offline_extensions = true;
+
+        let cfg = build_duckdb_config(&args).expect("build config");
+        let conn = Connection::open_in_memory_with_flags(cfg).expect("open db");
+        let err = load_extensions(&conn, &["httpfs".to_string()], true).unwrap_err();
+        assert!(err.to_string().contains("httpfs"), "unexpected err: {err}");
+
+        let _ = fs::remove_dir_all(&ext_dir);
+    }
+
+    #[test]
+    fn run_init_sql_executes_valid_script_and_reports_errors() {
+        let dir = unique_test_path("init-sql");
+        fs::create_dir_all(&dir).expect("create dir");
+        let good_path = dir.join("good.sql");
+        fs::write(
+            &good_path,
+            "-- bootstrap table\nCREATE TABLE init_t (id INTEGER, label VARCHAR);\nINSERT INTO init_t VALUES (1, 'ok');\n",
+        )
+        .expect("write good sql");
+
+        let conn = Connection::open_in_memory().expect("open db");
+        run_init_sql(&conn, good_path.to_str().unwrap()).expect("run good sql");
+        let (id, label): (i32, String) = conn
+            .query_row("SELECT id, label FROM init_t;", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .expect("query init_t");
+        assert_eq!((id, label.as_str()), (1, "ok"));
+
+        let missing_path = dir.join("missing.sql");
+        let err = run_init_sql(&conn, missing_path.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.to_string().contains("failed to read --init-sql"),
+            "unexpected err: {err}"
+        );
+
+        let bad_path = dir.join("bad.sql");
+        fs::write(&bad_path, "SELECT * FROM nonexistent_init_table;").expect("write bad sql");
+        let err = run_init_sql(&conn, bad_path.to_str().unwrap()).unwrap_err();
+        assert!(
+            err.to_string().contains("failed to execute --init-sql"),
+            "unexpected err: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -168,6 +168,12 @@ The `AUTH` command is sent unencrypted. It does not protect against an attacker 
 | `--temp-directory` | DuckDB default | Optional filesystem directory for DuckDB out-of-core disk spilling. Created if missing and probed for writability at startup. |
 | `--max-temp-directory-size` | DuckDB default | Optional cap on DuckDB disk spill usage (for example, `200GB` or `10GiB`). |
 | `--duckdb-threads` | DuckDB default | Optional DuckDB internal worker thread count (independent of `--max-concurrent-queries`). |
+| `--extensions` | `httpfs` | Comma-separated DuckDB extensions to load at startup. |
+| `--extension-directory` | DuckDB default | Optional local directory containing DuckDB extensions. |
+| `--offline-extensions` | `false` | Disable automatic extension installation and only `LOAD` local extensions. |
+| `--init-sql` | none | Optional path to a SQL file executed at startup before accepting clients. |
+| `--s3-credential-chain` | `false` | Create a default S3 secret (`luna_s3_default`) using DuckDB's AWS `credential_chain` provider. Automatically includes `httpfs` and `aws`. |
+| `--s3-region` | none | Optional AWS region for `--s3-credential-chain`. |
 | `--node-id` | `0.0.0.0:8080` | Node ID (`host:port`) for `hedge-rs`. |
 | `--hedge-db` | `?` (disabled) | Optional Spanner database path for `hedge-rs`. |
 | `--hedge-table` | `luna` | Optional Spanner lock table for `hedge-rs`. |
@@ -179,6 +185,24 @@ The `AUTH` command is sent unencrypted. It does not protect against an attacker 
 - **Spill to local disk:** On large workloads, point `--temp-directory` at a fast local SSD or NVMe mount (avoid `tmpfs`-backed `/tmp`, which consumes RAM) and pair it with `--max-temp-directory-size`.
 - **Abrupt termination cleanup:** DuckDB cleans up spill files on normal exit, but a `SIGKILL` mid-query can leave stale files in `--temp-directory`. Point `--temp-directory` at a dedicated ephemeral path and clear it on service restart if needed.
 - **Credential note:** `luna/scripts/startup-gcp-mig.sh` supports optional GCE instance metadata attributes (`luna-memory-limit`, `luna-temp-directory`, `luna-max-temp-directory-size`, `luna-max-concurrent-queries`, `luna-duckdb-threads`, and `luna-passwd`). Instance metadata is convenient for VPC-internal testing; prefer Secret Manager for production passwords.
+
+#### Offline extensions, init SQL, and AWS S3 IAM
+
+The Docker image pre-installs `httpfs` and `aws` into `/opt/luna/extensions` for the non-root `luna` user, so containers can start without outbound egress to `extensions.duckdb.org`:
+
+```sh
+# Air-gapped container startup (no outbound network)
+docker run --rm --network none -p 7688:7688 luna \
+  luna --api-host-port 0.0.0.0:7688 \
+  --offline-extensions \
+  --extension-directory /opt/luna/extensions \
+  --s3-credential-chain \
+  --s3-region ap-southeast-5
+```
+
+- **AWS EKS (IRSA or Pod Identity) and EC2 instance profiles:** Pass `--s3-credential-chain` (and optionally `--s3-region ap-southeast-5`). Luna automatically loads `httpfs` and `aws` and creates the database-wide `luna_s3_default` secret backed by DuckDB's AWS `credential_chain` provider. No static keys are written to disk.
+- **Startup initialization SQL:** Pass `--init-sql /path/to/init.sql` to execute a multi-statement SQL file (for example, shared views, tables, or non-AWS secrets) after extensions and any S3 secret are configured, and before the TCP listener binds. Prefer `--s3-credential-chain` on AWS; if `--init-sql` holds static credentials, restrict its permissions to `0600`.
+- **AWS ASG script:** `luna/scripts/startup-aws-asg.sh` honors optional environment variables: `LUNA_EXTENSIONS`, `LUNA_EXTENSION_DIRECTORY`, `LUNA_OFFLINE_EXTENSIONS`, `LUNA_S3_CREDENTIAL_CHAIN`, `LUNA_S3_REGION`, and `LUNA_INIT_SQL`.
 
 ## Build and run (local)
 

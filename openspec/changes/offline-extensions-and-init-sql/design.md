@@ -47,7 +47,8 @@ Run startup initialization in strict order:
 1. Parse and validate flags.
 2. Build `duckdb::Config` (including `extension_directory`, `autoinstall_known_extensions`, and any flags from `duckdb-resource-controls`) and open `base_conn`.
 3. For each extension: if `--offline-extensions` is `false`, run `INSTALL <ext>;`; then run `LOAD <ext>;`.
-4. If `--s3-credential-chain` is `true`, execute `CREATE OR REPLACE SECRET luna_s3_default (TYPE s3, PROVIDER credential_chain[, REGION '<region>']);`.
+4. If `--s3-credential-chain` is `true`, execute `CREATE OR REPLACE SECRET luna_s3_default (TYPE s3, PROVIDER credential_chain, REFRESH 'auto', VALIDATION 'none'[, REGION '<region>']);`.
+   DuckDB 1.4+ validates secrets eagerly by default (`VALIDATION 'exists'`), which fails startup when no AWS credentials are active yet (such as air-gapped smoke tests or delayed credential injection). Setting `VALIDATION 'none'` allows startup to succeed while `REFRESH 'auto'` ensures rotating EKS IRSA, Pod Identity, and EC2 IMDS credentials refresh automatically at query time.
 5. If `--init-sql` is set, read the file with `std::fs::read_to_string` and run `base_conn.execute_batch(&sql)`.
 6. Only then bind the TCP listener.
 

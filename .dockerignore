@@ -2,9 +2,6 @@
 target/
 **/target/
 
-# Cargo lock for workspace
-Cargo.lock
-
 # IDE files
 .vscode/
 .idea/

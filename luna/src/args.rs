@@ -60,6 +60,30 @@ pub struct Args {
     #[arg(long, value_parser = parse_positive_usize)]
     pub duckdb_threads: Option<usize>,
 
+    /// Comma-separated DuckDB extensions to load at startup
+    #[arg(long, default_value = "httpfs")]
+    pub extensions: String,
+
+    /// Optional local directory containing DuckDB extensions
+    #[arg(long)]
+    pub extension_directory: Option<String>,
+
+    /// Disable automatic extension installation and only LOAD local extensions
+    #[arg(long, default_value_t = false)]
+    pub offline_extensions: bool,
+
+    /// Optional path to a SQL file executed at startup before accepting clients
+    #[arg(long)]
+    pub init_sql: Option<String>,
+
+    /// Create a default S3 secret using DuckDB's AWS credential_chain provider
+    #[arg(long, default_value_t = false)]
+    pub s3_credential_chain: bool,
+
+    /// Optional AWS region for --s3-credential-chain
+    #[arg(long)]
+    pub s3_region: Option<String>,
+
     /// Test anything, set to any value (other than "?") to enable
     #[arg(long, default_value = "?")]
     pub scratch: String,
