@@ -46,3 +46,9 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked
+
+      - name: Run clippy (no default features)
+        run: cargo clippy --all-targets --locked -p luna --no-default-features -- -D warnings
+
+      - name: Run tests (no default features)
+        run: cargo test --locked -p luna --no-default-features

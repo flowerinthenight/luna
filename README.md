@@ -1,5 +1,5 @@
 > [!CAUTION]
-> **Alpha-level software.** Development is actively ongoing. API will most likely change.
+> **Beta-level software.** Suitable for single-node deployments; CLI flags and wire protocol details may still evolve before v1.0.
 
 [![default](https://github.com/flowerinthenight/luna/actions/workflows/default.yml/badge.svg)](https://github.com/flowerinthenight/luna/actions/workflows/default.yml)
 
@@ -258,8 +258,11 @@ readinessProbe:
 The following guide uses [`lunactl`](https://github.com/flowerinthenight/lunactl/), a test cmdline for Luna. A [sample CSV](./luna/tests/) (copied from [sample-csv-files](https://github.com/datablist/sample-csv-files)) is also included to test filesystem-based data imports.
 
 ```sh
-# Build binary.
+# Build binary (includes the optional `hedge` cluster coordination feature by default).
 $ cargo build
+
+# Or build a smaller standalone binary without `hedge_rs` / Spanner dependencies (e.g., AWS).
+$ cargo build --release --no-default-features
 
 # Run on default port 7688.
 $ RUST_LOG=info ./target/debug/luna
@@ -301,8 +304,11 @@ $ lunactl -p "SELECT id, email FROM users LIMIT 5;"
 You can also build and run Luna using Docker and Docker Compose:
 
 ```sh
-# Build the Docker image
+# Build the Docker image (default includes the `hedge` feature)
 $ docker build -t luna .
+
+# Or build without `hedge_rs` / Spanner dependencies for standalone or AWS deployments
+$ docker build --build-arg ENABLE_HEDGE=false -t luna .
 
 # The provided `docker-compose.yml` sets up Luna
 # with persistent data and test data mounted.

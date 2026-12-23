@@ -11,7 +11,12 @@ COPY Cargo.toml .
 COPY Cargo.lock .
 COPY rustfmt.toml .
 COPY luna luna/
-RUN cargo build --release --locked
+ARG ENABLE_HEDGE=true
+RUN if [ "$ENABLE_HEDGE" = "true" ]; then \
+        cargo build --release --locked; \
+    else \
+        cargo build --release --locked -p luna --no-default-features; \
+    fi
 
 FROM debian:stable-slim
 RUN apt-get update && apt-get install -y \

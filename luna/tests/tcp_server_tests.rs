@@ -1249,3 +1249,44 @@ async fn invalid_tls_config_exits_nonzero_before_bind() {
         );
     }
 }
+
+#[cfg(not(feature = "hedge"))]
+#[tokio::test]
+async fn no_hedge_feature_rejects_hedge_db_and_runs_standalone() {
+    let home_dir = common::db_home_dir().await.expect("db home dir");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_luna"))
+        .arg("--api-host-port")
+        .arg("127.0.0.1:0")
+        .arg("--db-home-dir")
+        .arg(home_dir)
+        .arg("--hedge-db")
+        .arg("projects/p/instances/i/databases/db")
+        .env("RUST_LOG", "info")
+        .output()
+        .expect("run luna without hedge feature");
+
+    assert!(
+        !out.status.success(),
+        "--hedge-db must exit non-zero without hedge feature"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("hedge"),
+        "expected error mentioning hedge feature, got:\n{stderr}"
+    );
+    assert!(
+        !stderr.contains("listening from"),
+        "must not bind TCP listener; stderr:\n{stderr}"
+    );
+
+    let server = TestServer::spawn(&[]).await.expect("spawn standalone server");
+    let mut client = server.connect().await.expect("connect");
+    let batches = client.query("SELECT 1;").await.expect("query");
+    let col = batches[0]
+        .column(0)
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .expect("Int32Array");
+    assert_eq!(col.value(0), 1);
+}

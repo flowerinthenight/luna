@@ -7,6 +7,10 @@ authors = { workspace = true }
 license = { workspace = true }
 repository = { workspace = true }
 
+[features]
+default = ["hedge"]
+hedge = ["dep:hedge_rs"]
+
 [dependencies]
 anyhow = { workspace = true }
 arrow = { workspace = true }
@@ -16,7 +20,7 @@ clap = { workspace = true }
 ctrlc = { workspace = true }
 duckdb = { workspace = true }
 env_logger = { workspace = true }
-hedge_rs = { workspace = true }
+hedge_rs = { workspace = true, optional = true }
 log = { workspace = true }
 memchr = { workspace = true }
 num_cpus = { workspace = true }

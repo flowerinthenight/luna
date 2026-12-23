@@ -2,6 +2,7 @@ mod args;
 mod gen_work;
 mod health_server;
 mod metrics;
+#[cfg(feature = "hedge")]
 mod op_handler;
 mod tcp_server;
 mod tls;
@@ -13,16 +14,21 @@ use bcrypt::hash;
 use clap::Parser;
 use duckdb::{Config, Connection, params};
 use health_server::HealthServer;
+#[cfg(feature = "hedge")]
 use hedge_rs::*;
 use log::*;
 use metrics::ServerMetrics;
+#[cfg(feature = "hedge")]
+use std::sync::{
+    Mutex,
+    mpsc::{Receiver, Sender, channel},
+};
 use std::{
     fs::{self, OpenOptions},
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicU64, Ordering},
-        mpsc::{Receiver, Sender, channel},
     },
     time::Duration,
 };
@@ -42,6 +48,11 @@ fn main() -> Result<()> {
 
     if args.scratch != "?" {
         return scratch();
+    }
+
+    #[cfg(not(feature = "hedge"))]
+    if args.hedge_db != "?" {
+        bail!("--hedge-db requires a build compiled with the 'hedge' Cargo feature");
     }
 
     let max_concurrent_queries = args.max_concurrent_queries;
@@ -107,7 +118,9 @@ fn main() -> Result<()> {
         let _ = shutdown_tx.send(true);
     })?;
 
+    #[cfg(feature = "hedge")]
     let mut op = vec![];
+    #[cfg(feature = "hedge")]
     if args.hedge_db != "?" {
         let (tx_comms, rx_comms): (Sender<Comms>, Receiver<Comms>) = channel();
         op = vec![Arc::new(Mutex::new(
@@ -183,6 +196,7 @@ fn main() -> Result<()> {
     }
     rt.shutdown_timeout(Duration::from_secs(5));
 
+    #[cfg(feature = "hedge")]
     if !op.is_empty() {
         let mut mg = match op[0].lock() {
             Err(e) => return Err(anyhow!("{e}")),
