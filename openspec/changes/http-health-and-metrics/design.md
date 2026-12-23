@@ -2,6 +2,8 @@
 
 ## Context
 
+Recommended implementation order: 4 of 6 (after `query-timeout-and-cancellation`); see `openspec/ROADMAP.md`.
+
 See `proposal.md` for motivation. Today Luna binds only one TCP listener (`--api-host-port`, default `0.0.0.0:7688`). Container orchestrators (EKS, GKE) and load balancers (NLB, ALB) need unauthenticated HTTP health/readiness probes and a Prometheus scrape endpoint without polluting TCP connection logs or opening authenticated SQL sessions.
 
 ## Goals / Non-Goals

@@ -2,6 +2,8 @@
 
 ## Context
 
+Recommended implementation order: 3 of 6 (after `offline-extensions-and-init-sql`); see `openspec/ROADMAP.md`.
+
 See `proposal.md` for motivation. Today `handle_stream` in `luna/src/tcp_server.rs` moves `conn` into `tokio::task::spawn_blocking`, awaits chunks from `rx.recv().await`, and exits the loop if `write_half.write_all(&chunk).await` fails. Because `proto_duck_query` only notices a closed `tx` channel between yielded batches, a DuckDB statement blocked inside execution (computing a large join, reading a slow S3 object, or running a heavy aggregation) keeps holding CPU, RAM, and its `Semaphore` permit until it finishes naturally. There is also no per-statement timeout.
 
 `duckdb 1.4.3` exposes `Connection::interrupt_handle(&self) -> Arc<InterruptHandle>` with a thread-safe `interrupt(&self)` method that signals DuckDB to abort the currently running query and return an `Interrupt Error`.

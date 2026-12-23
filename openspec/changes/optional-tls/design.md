@@ -2,6 +2,8 @@
 
 ## Context
 
+Recommended implementation order: 5 of 6 (after `http-health-and-metrics`); see `openspec/ROADMAP.md`.
+
 See `proposal.md` for motivation. `Cargo.toml` already pins `rustls = { version = "0.23.35", default-features = false, features = ["ring", "logging", "std", "tls12"] }`. Today `TcpServer::run` passes raw `TcpStream` directly into `handle_stream`, which calls `stream.into_split()`.
 
 ## Goals / Non-Goals

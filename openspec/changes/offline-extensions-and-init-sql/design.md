@@ -2,6 +2,8 @@
 
 ## Context
 
+Recommended implementation order: 2 of 6 (after `duckdb-resource-controls`); see `openspec/ROADMAP.md`.
+
 See `proposal.md` for motivation. Currently `luna/src/main.rs` opens DuckDB with `Connection::open_in_memory()?` and runs:
 - `SET home_directory = '<db_home_dir>';`
 - `INSTALL httpfs;`

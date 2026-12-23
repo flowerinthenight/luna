@@ -2,6 +2,8 @@
 
 ## Context
 
+Recommended implementation order: 6 of 6 (after `optional-tls`); see `openspec/ROADMAP.md`.
+
 See `proposal.md` for motivation. Distributed query routing via `hedge_rs` is committed roadmap work, so `hedge` must remain enabled by default. At the same time, stateless AWS deployments run multiple independent Luna replicas reading S3 Parquet directly and never set `--hedge-db`. Excluding `hedge_rs` from those builds removes `spindle-rs` and GCP Spanner client crates, shrinking build time and binary size.
 
 Currently `hedge_rs` is referenced in only two source files:
