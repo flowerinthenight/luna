@@ -1,7 +1,7 @@
 mod common;
 
 use common::{MAX_FRAME_LEN, TestClient, TestServer, extract_status};
-use duckdb::arrow::array::{Array, Int32Array, Int64Array};
+use duckdb::arrow::array::{Array, Int32Array, Int64Array, StringArray};
 use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -414,4 +414,131 @@ async fn bind_failure_exits_nonzero() {
         stderr.contains("failed to bind") || stderr.contains("Address already in use"),
         "expected bind error in stderr, got: {stderr}"
     );
+}
+
+#[tokio::test]
+async fn resource_control_flags_apply_and_create_temp_directory() {
+    let base = std::env::temp_dir().join(format!("luna-it-res-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let nested_tmp = base.join("nested").join("spill");
+    let nested_tmp_str = nested_tmp.to_str().unwrap();
+
+    let server = TestServer::spawn(&[
+        "--memory-limit",
+        "512MiB",
+        "--temp-directory",
+        nested_tmp_str,
+        "--max-temp-directory-size",
+        "2GiB",
+        "--duckdb-threads",
+        "2",
+    ])
+    .await
+    .expect("spawn server with resource controls");
+
+    assert!(nested_tmp.is_dir(), "expected nested temp directory to be created");
+
+    let mut client = server.connect().await.expect("connect");
+    let batches = client
+        .query(
+            "SELECT \
+                CAST(current_setting('memory_limit') AS VARCHAR), \
+                CAST(current_setting('temp_directory') AS VARCHAR), \
+                CAST(current_setting('max_temp_directory_size') AS VARCHAR), \
+                CAST(current_setting('threads') AS VARCHAR);",
+        )
+        .await
+        .expect("query current_setting");
+
+    assert_eq!(batches.len(), 1);
+    let get_str = |col: usize| {
+        batches[0]
+            .column(col)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray")
+            .value(0)
+            .to_string()
+    };
+
+    let mem = get_str(0);
+    let temp = get_str(1);
+    let max_temp = get_str(2);
+    let threads = get_str(3);
+
+    assert!(mem.contains("512"), "unexpected memory_limit: {mem}");
+    assert_eq!(temp, nested_tmp_str);
+    assert!(max_temp.contains("2"), "unexpected max_temp_directory_size: {max_temp}");
+    assert_eq!(threads, "2");
+
+    drop(client);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn invalid_resource_control_flags_exit_nonzero_before_bind() {
+    let home_dir = common::db_home_dir().await.expect("db home dir");
+    let regular_file = std::env::temp_dir().join(format!("luna-it-regfile-{}", std::process::id()));
+    std::fs::write(&regular_file, b"not a dir").expect("create regular file");
+    let regular_file_str = regular_file.to_str().unwrap();
+
+    let cases: Vec<(&str, Vec<&str>, &str)> = vec![
+        ("invalid memory_limit", vec!["--memory-limit", "not-a-size"], "memory"),
+        (
+            "invalid max_temp_directory_size",
+            vec!["--max-temp-directory-size", "invalid"],
+            "temp",
+        ),
+        ("zero duckdb_threads", vec!["--duckdb-threads", "0"], "at least 1"),
+        (
+            "regular file temp_directory",
+            vec!["--temp-directory", regular_file_str],
+            "not a directory",
+        ),
+    ];
+
+    for (label, extra, expected_substr) in cases {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_luna"))
+            .arg("--api-host-port")
+            .arg("127.0.0.1:0")
+            .arg("--db-home-dir")
+            .arg(home_dir)
+            .args(&extra)
+            .env("RUST_LOG", "info")
+            .output()
+            .expect("run luna");
+
+        assert!(!out.status.success(), "{label}: expected non-zero exit");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("listening from"),
+            "{label}: must not bind TCP listener; stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.to_lowercase().contains(expected_substr),
+            "{label}: expected {expected_substr:?} in stderr, got:\n{stderr}"
+        );
+    }
+
+    let _ = std::fs::remove_file(&regular_file);
+}
+
+#[tokio::test]
+async fn startup_logs_effective_duckdb_resource_settings() {
+    let server = TestServer::spawn(&[]).await.expect("spawn server");
+    let _client = server.connect().await.expect("connect");
+    let stderr = server.stop_and_read_stderr();
+
+    for needle in [
+        "memory_limit=",
+        "temp_directory=",
+        "max_temp_directory_size=",
+        "threads=",
+    ] {
+        assert!(
+            stderr.contains(needle),
+            "expected {needle:?} in startup log, got:\n{stderr}"
+        );
+    }
 }

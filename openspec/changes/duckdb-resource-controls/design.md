@@ -21,11 +21,11 @@ See `proposal.md` for motivation. Today `luna/src/main.rs` opens DuckDB with `Co
 
 ## Decisions
 
-### Apply all settings through `duckdb::Config` rather than `SET` SQL statements
+### Apply global resource settings through `duckdb::Config` and escape `home_directory`
 
-`build_duckdb_config(&args) -> Result<duckdb::Config>` populates `home_directory` plus any provided `memory_limit`, `temp_directory`, `max_temp_directory_size`, and `threads` via `Config::with` / `Config::threads`, and `main` opens the database with `Connection::open_in_memory_with_flags(config)`.
+`build_duckdb_config(&args) -> Result<duckdb::Config>` populates any provided `memory_limit`, `temp_directory`, `max_temp_directory_size`, and `threads` via `Config::with`, and `main` opens the database with `Connection::open_in_memory_with_flags(config)`.
 
-This eliminates SQL string interpolation for paths containing quotes or special characters (including the existing `--db-home-dir`), guarantees settings are active before `INSTALL httpfs` / `LOAD httpfs` run, and ensures DuckDB enforces them at the database instance level for all cloned connections.
+Because DuckDB 1.4.3 registers `home_directory` as `DUCKDB_LOCAL` (a client-context setting rejected by `duckdb_set_config`), `--db-home-dir` is applied immediately after opening via a helper that escapes single quotes (`'` -> `''`) in `SET home_directory = '...';`. The four global resource settings remain enforced at the database instance level before `INSTALL httpfs` / `LOAD httpfs` run and apply to all cloned connections.
 
 *Alternative considered.* Running `SET memory_limit = ...` statements after `Connection::open_in_memory()`. Works for most settings, but requires manual SQL escaping for paths and defers validation until after the database is already open.
 

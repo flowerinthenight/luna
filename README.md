@@ -164,10 +164,21 @@ The `AUTH` command is sent unencrypted. It does not protect against an attacker 
 | `--db-home-dir` | `/tmp` | DuckDB home directory. |
 | `--passwd` | `?` (disabled) | Require per-connection `AUTH <password>` when set. |
 | `--max-concurrent-queries` | host CPU count | Maximum number of statements executing against DuckDB concurrently. Requests above the limit wait in FIFO order. |
+| `--memory-limit` | DuckDB default | Optional DuckDB memory limit (for example, `64GB`, `512MiB`, or `80%`). |
+| `--temp-directory` | DuckDB default | Optional filesystem directory for DuckDB out-of-core disk spilling. Created if missing and probed for writability at startup. |
+| `--max-temp-directory-size` | DuckDB default | Optional cap on DuckDB disk spill usage (for example, `200GB` or `10GiB`). |
+| `--duckdb-threads` | DuckDB default | Optional DuckDB internal worker thread count (independent of `--max-concurrent-queries`). |
 | `--node-id` | `0.0.0.0:8080` | Node ID (`host:port`) for `hedge-rs`. |
 | `--hedge-db` | `?` (disabled) | Optional Spanner database path for `hedge-rs`. |
 | `--hedge-table` | `luna` | Optional Spanner lock table for `hedge-rs`. |
 | `--hedge-lockname` | `luna` | Optional lock name for `hedge-rs`. |
+
+#### Resource controls and disk spilling guidance
+
+- **Leave RAM headroom:** `--memory-limit` bounds DuckDB's buffer pool, not Rust, Tokio, or Arrow IPC response buffers. On dedicated VMs or containers, set `--memory-limit` to roughly `75%` to `80%` of host RAM rather than `95%`.
+- **Spill to local disk:** On large workloads, point `--temp-directory` at a fast local SSD or NVMe mount (avoid `tmpfs`-backed `/tmp`, which consumes RAM) and pair it with `--max-temp-directory-size`.
+- **Abrupt termination cleanup:** DuckDB cleans up spill files on normal exit, but a `SIGKILL` mid-query can leave stale files in `--temp-directory`. Point `--temp-directory` at a dedicated ephemeral path and clear it on service restart if needed.
+- **Credential note:** `luna/scripts/startup-gcp-mig.sh` supports optional GCE instance metadata attributes (`luna-memory-limit`, `luna-temp-directory`, `luna-max-temp-directory-size`, `luna-max-concurrent-queries`, `luna-duckdb-threads`, and `luna-passwd`). Instance metadata is convenient for VPC-internal testing; prefer Secret Manager for production passwords.
 
 ## Build and run (local)
 

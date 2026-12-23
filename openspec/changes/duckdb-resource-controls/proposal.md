@@ -11,7 +11,7 @@ CLI configuration and database startup:
 - Add `--temp-directory` (optional path, e.g., `/mnt/disks/ssd/luna-tmp`) to direct DuckDB's out-of-core spilling to disk-backed storage.
 - Add `--max-temp-directory-size` (optional string, e.g., `200GB`) to cap disk spill usage when `--temp-directory` is set.
 - Add `--duckdb-threads` (optional positive integer) to tune DuckDB's internal per-process worker thread count independently of `--max-concurrent-queries`.
-- Switch `Connection::open_in_memory()` in `main.rs` to `Connection::open_in_memory_with_flags(config)` so all resource settings (including `--db-home-dir`) are applied cleanly at open time without SQL string interpolation, and fail startup with a non-zero exit if any value is invalid or the temp directory cannot be created.
+- Switch `Connection::open_in_memory()` in `main.rs` to `Connection::open_in_memory_with_flags(config)` so the four global resource settings (`memory_limit`, `temp_directory`, `max_temp_directory_size`, and `threads`) are applied cleanly at open time, apply `--db-home-dir` via SQL-escaped `SET home_directory` immediately after opening (because DuckDB 1.4.3 registers `home_directory` as `DUCKDB_LOCAL`), and fail startup with a non-zero exit if any value is invalid or the temp directory cannot be created.
 - Log the resolved effective DuckDB resource settings (`memory_limit`, `temp_directory`, `max_temp_directory_size`, and `threads`) at startup by reading `current_setting(...)`.
 
 Deployment and docs:

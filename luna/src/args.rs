@@ -44,6 +44,22 @@ pub struct Args {
     #[arg(long, default_value_t = num_cpus::get(), value_parser = parse_positive_usize)]
     pub max_concurrent_queries: usize,
 
+    /// Optional DuckDB memory limit (e.g., 64GB, 512MiB, or 80%)
+    #[arg(long)]
+    pub memory_limit: Option<String>,
+
+    /// Optional directory for DuckDB out-of-core disk spilling
+    #[arg(long)]
+    pub temp_directory: Option<String>,
+
+    /// Optional cap on DuckDB disk spill usage (e.g., 200GB or 10GiB)
+    #[arg(long)]
+    pub max_temp_directory_size: Option<String>,
+
+    /// Optional DuckDB internal worker thread count (independent of --max-concurrent-queries)
+    #[arg(long, value_parser = parse_positive_usize)]
+    pub duckdb_threads: Option<usize>,
+
     /// Test anything, set to any value (other than "?") to enable
     #[arg(long, default_value = "?")]
     pub scratch: String,

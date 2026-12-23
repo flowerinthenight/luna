@@ -72,7 +72,7 @@ The server SHALL expose an optional `--duckdb-threads` command line flag accepti
 
 ### Requirement: Startup resource configuration reporting
 
-The server SHALL log the effective resolved values of `memory_limit`, `temp_directory`, `max_temp_directory_size`, and `threads` after opening the DuckDB database, and SHALL pass `--db-home-dir` through DuckDB's configuration API rather than SQL string interpolation.
+The server SHALL log the effective resolved values of `memory_limit`, `temp_directory`, `max_temp_directory_size`, and `threads` after opening the DuckDB database, and SHALL safely escape single quotes when applying `--db-home-dir` via `SET home_directory` (since DuckDB 1.4.3 registers `home_directory` as a local setting rather than a global `DBConfig` option).
 
 #### Scenario: Effective values logged on startup
 

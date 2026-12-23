@@ -110,6 +110,16 @@ impl TestServer {
         stream.set_nodelay(true)?;
         Ok(TestClient { stream })
     }
+
+    pub fn stop_and_read_stderr(mut self) -> String {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let mut stderr = String::new();
+        if let Some(mut pipe) = self.child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        stderr
+    }
 }
 
 impl Drop for TestServer {
