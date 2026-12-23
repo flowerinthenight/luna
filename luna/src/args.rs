@@ -44,6 +44,18 @@ pub struct Args {
     #[arg(long, default_value = "?")]
     pub passwd: String,
 
+    /// Optional path to TLS server certificate chain PEM file
+    #[arg(long)]
+    pub tls_cert: Option<String>,
+
+    /// Optional path to TLS server private key PEM file
+    #[arg(long)]
+    pub tls_key: Option<String>,
+
+    /// Optional path to client CA bundle PEM file for mutual TLS (requires --tls-cert and --tls-key)
+    #[arg(long)]
+    pub tls_client_ca: Option<String>,
+
     /// Maximum number of queries executing against DuckDB concurrently
     #[arg(long, default_value_t = num_cpus::get(), value_parser = parse_positive_usize)]
     pub max_concurrent_queries: usize,

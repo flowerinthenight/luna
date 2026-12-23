@@ -966,3 +966,286 @@ async fn health_bind_failure_exits_nonzero() {
     );
     drop(occupied);
 }
+
+struct TestPki {
+    dir: std::path::PathBuf,
+    ca_pem: String,
+    server_cert_path: String,
+    server_key_path: String,
+    ca_path: String,
+    client_cert_pem: String,
+    client_key_pem: String,
+    untrusted_cert_pem: String,
+    untrusted_key_pem: String,
+}
+
+impl Drop for TestPki {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn generate_test_pki(label: &str) -> TestPki {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
+
+    let dir = std::env::temp_dir().join(format!("luna-it-tls-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create pki dir");
+
+    let make_ca = || {
+        let key = KeyPair::generate().expect("ca key");
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let cert = params.self_signed(&key).expect("ca cert");
+        (cert, key)
+    };
+
+    let (ca_cert, ca_key) = make_ca();
+    let (other_ca_cert, other_ca_key) = make_ca();
+
+    let server_key = KeyPair::generate().expect("server key");
+    let server_params =
+        CertificateParams::new(vec!["localhost".to_string(), "127.0.0.1".to_string()]).expect("server params");
+    let server_cert = server_params
+        .signed_by(&server_key, &ca_cert, &ca_key)
+        .expect("server cert");
+
+    let client_key = KeyPair::generate().expect("client key");
+    let client_params = CertificateParams::new(vec!["luna-client".to_string()]).expect("client params");
+    let client_cert = client_params
+        .signed_by(&client_key, &ca_cert, &ca_key)
+        .expect("client cert");
+
+    let untrusted_key = KeyPair::generate().expect("untrusted key");
+    let untrusted_params = CertificateParams::new(vec!["evil-client".to_string()]).expect("untrusted params");
+    let untrusted_cert = untrusted_params
+        .signed_by(&untrusted_key, &other_ca_cert, &other_ca_key)
+        .expect("untrusted cert");
+
+    let server_cert_path = dir.join("server.pem");
+    let server_key_path = dir.join("server.key");
+    let ca_path = dir.join("ca.pem");
+    let ca_pem = ca_cert.pem();
+
+    std::fs::write(&server_cert_path, server_cert.pem()).expect("write server cert");
+    std::fs::write(&server_key_path, server_key.serialize_pem()).expect("write server key");
+    std::fs::write(&ca_path, &ca_pem).expect("write ca cert");
+
+    TestPki {
+        dir,
+        ca_pem,
+        server_cert_path: server_cert_path.to_string_lossy().into_owned(),
+        server_key_path: server_key_path.to_string_lossy().into_owned(),
+        ca_path: ca_path.to_string_lossy().into_owned(),
+        client_cert_pem: client_cert.pem(),
+        client_key_pem: client_key.serialize_pem(),
+        untrusted_cert_pem: untrusted_cert.pem(),
+        untrusted_key_pem: untrusted_key.serialize_pem(),
+    }
+}
+
+async fn connect_tls(
+    addr: &str,
+    ca_pem: &str,
+    client_identity: Option<(&str, &str)>,
+) -> std::io::Result<TestClient<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>> {
+    use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+    use std::{io::Cursor, sync::Arc};
+    use tokio_rustls::TlsConnector;
+
+    let mut roots = RootCertStore::empty();
+    let ca_certs: Vec<_> = rustls_pemfile::certs(&mut Cursor::new(ca_pem.as_bytes()))
+        .collect::<Result<_, _>>()
+        .expect("parse ca pem");
+    roots.add_parsable_certificates(ca_certs);
+
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_root_certificates(roots);
+
+    let config = match client_identity {
+        Some((cert_pem, key_pem)) => {
+            let certs: Vec<_> = rustls_pemfile::certs(&mut Cursor::new(cert_pem.as_bytes()))
+                .collect::<Result<_, _>>()
+                .expect("parse client cert");
+            let key = rustls_pemfile::private_key(&mut Cursor::new(key_pem.as_bytes()))
+                .expect("parse client key")
+                .expect("client key present");
+            builder.with_client_auth_cert(certs, key).expect("client auth config")
+        }
+        None => builder.with_no_client_auth(),
+    };
+
+    let connector = TlsConnector::from(Arc::new(config));
+    let tcp = tokio::net::TcpStream::connect(addr).await?;
+    let server_name = ServerName::try_from("localhost").expect("server name");
+    let tls = connector.connect(server_name, tcp).await?;
+    Ok(TestClient { stream: tls })
+}
+
+#[tokio::test]
+async fn tls_and_mtls_connections_and_plaintext_isolation() {
+    let pki = generate_test_pki("tls-mtls");
+
+    // 1. Server-only TLS + AUTH + plaintext & stalled peer isolation.
+    let tls_server = TestServer::spawn(&[
+        "--tls-cert",
+        &pki.server_cert_path,
+        "--tls-key",
+        &pki.server_key_path,
+        "--passwd",
+        "tlspw",
+    ])
+    .await
+    .expect("spawn tls server");
+
+    // Hold open a stalled TCP connection that never sends a TLS ClientHello.
+    let _stalled = tokio::net::TcpStream::connect(&tls_server.addr)
+        .await
+        .expect("connect stalled peer");
+
+    // Plaintext client sending raw RESP bytes must be closed cleanly.
+    let mut plain = tls_server.connect().await.expect("connect plaintext peer");
+    let _ = plain.send_raw(b"$11\r\nq:SELECT 1;\r\n").await;
+    let mut plain_buf = Vec::new();
+    let plain_res = timeout(Duration::from_secs(3), plain.stream.read_to_end(&mut plain_buf)).await;
+    assert!(
+        plain_res.is_ok(),
+        "plaintext connection to TLS listener must fail/close cleanly"
+    );
+
+    // Valid TLS client must still authenticate, execute, and query unaffected.
+    let mut tls_client = timeout(Duration::from_secs(5), connect_tls(&tls_server.addr, &pki.ca_pem, None))
+        .await
+        .expect("tls connect timeout")
+        .expect("tls connect");
+    tls_client.send_auth("tlspw").await.expect("send auth");
+    let auth_batches = tls_client.read_ipc_stream().await.expect("read auth");
+    assert_eq!(extract_status(&auth_batches).unwrap().1, "OK");
+
+    assert_eq!(
+        tls_client.exec("CREATE TABLE tls_t (v INTEGER);").await.unwrap().1,
+        "OK"
+    );
+    assert_eq!(tls_client.exec("INSERT INTO tls_t VALUES (7);").await.unwrap().1, "OK");
+    let b = tls_client.query("SELECT v FROM tls_t;").await.expect("tls query");
+    let col = b[0].column(0).as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(col.value(0), 7);
+    drop(tls_client);
+    drop(tls_server);
+
+    // 2. Mutual TLS: valid client succeeds, missing and untrusted client certs rejected.
+    let mtls_server = TestServer::spawn(&[
+        "--tls-cert",
+        &pki.server_cert_path,
+        "--tls-key",
+        &pki.server_key_path,
+        "--tls-client-ca",
+        &pki.ca_path,
+    ])
+    .await
+    .expect("spawn mtls server");
+
+    let mut valid_client = connect_tls(
+        &mtls_server.addr,
+        &pki.ca_pem,
+        Some((&pki.client_cert_pem, &pki.client_key_pem)),
+    )
+    .await
+    .expect("valid mtls connect");
+    let b = valid_client.query("SELECT 123;").await.expect("valid mtls query");
+    assert_eq!(
+        b[0].column(0).as_any().downcast_ref::<Int32Array>().unwrap().value(0),
+        123
+    );
+
+    // Missing client cert fails at handshake or first read (TLS 1.3 alert).
+    let no_cert_ok = match connect_tls(&mtls_server.addr, &pki.ca_pem, None).await {
+        Err(_) => false,
+        Ok(mut c) => c.query("SELECT 1;").await.is_ok(),
+    };
+    assert!(!no_cert_ok, "mTLS must reject client with no certificate");
+
+    // Untrusted client cert fails at handshake or first read (TLS 1.3 alert).
+    let untrusted_ok = match connect_tls(
+        &mtls_server.addr,
+        &pki.ca_pem,
+        Some((&pki.untrusted_cert_pem, &pki.untrusted_key_pem)),
+    )
+    .await
+    {
+        Err(_) => false,
+        Ok(mut c) => c.query("SELECT 1;").await.is_ok(),
+    };
+    assert!(!untrusted_ok, "mTLS must reject client with untrusted certificate");
+
+    // Sibling valid mTLS client remains unaffected.
+    let mut sibling = connect_tls(
+        &mtls_server.addr,
+        &pki.ca_pem,
+        Some((&pki.client_cert_pem, &pki.client_key_pem)),
+    )
+    .await
+    .expect("sibling mtls connect");
+    let b = sibling.query("SELECT 456;").await.expect("sibling mtls query");
+    assert_eq!(
+        b[0].column(0).as_any().downcast_ref::<Int32Array>().unwrap().value(0),
+        456
+    );
+}
+
+#[tokio::test]
+async fn invalid_tls_config_exits_nonzero_before_bind() {
+    let pki = generate_test_pki("invalid-cfg");
+    let home_dir = common::db_home_dir().await.expect("db home dir");
+    let bad_pem = pki.dir.join("bad.pem");
+    std::fs::write(&bad_pem, b"not valid pem").expect("write bad pem");
+    let bad_pem_s = bad_pem.to_str().unwrap();
+
+    let cases: Vec<(&str, Vec<&str>)> = vec![
+        ("cert without key", vec!["--tls-cert", &pki.server_cert_path]),
+        ("key without cert", vec!["--tls-key", &pki.server_key_path]),
+        ("ca without cert/key", vec!["--tls-client-ca", &pki.ca_path]),
+        (
+            "bad cert pem",
+            vec!["--tls-cert", bad_pem_s, "--tls-key", &pki.server_key_path],
+        ),
+        (
+            "bad key pem",
+            vec!["--tls-cert", &pki.server_cert_path, "--tls-key", bad_pem_s],
+        ),
+        (
+            "bad ca pem",
+            vec![
+                "--tls-cert",
+                &pki.server_cert_path,
+                "--tls-key",
+                &pki.server_key_path,
+                "--tls-client-ca",
+                bad_pem_s,
+            ],
+        ),
+    ];
+
+    for (label, extra) in cases {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_luna"))
+            .arg("--api-host-port")
+            .arg("127.0.0.1:0")
+            .arg("--db-home-dir")
+            .arg(home_dir)
+            .args(&extra)
+            .env("RUST_LOG", "info")
+            .output()
+            .expect("run luna with invalid tls config");
+
+        assert!(!out.status.success(), "{label}: expected non-zero exit");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("listening from"),
+            "{label}: must not bind TCP listener; stderr:\n{stderr}"
+        );
+    }
+}

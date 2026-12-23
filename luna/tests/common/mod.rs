@@ -17,7 +17,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpStream,
     sync::OnceCell,
     time::timeout,
@@ -129,15 +129,17 @@ impl Drop for TestServer {
     }
 }
 
-pub struct TestClient {
-    pub stream: TcpStream,
+pub struct TestClient<S = TcpStream> {
+    pub stream: S,
 }
 
-impl TestClient {
+impl TestClient<TcpStream> {
     pub fn encode_frame(payload: &str) -> Vec<u8> {
         format!("${}\r\n{}\r\n", payload.len(), payload).into_bytes()
     }
+}
 
+impl<S: AsyncRead + AsyncWrite + Unpin> TestClient<S> {
     pub async fn send_raw(&mut self, data: &[u8]) -> Result<()> {
         self.stream.write_all(data).await?;
         self.stream.flush().await?;
@@ -145,7 +147,7 @@ impl TestClient {
     }
 
     pub async fn send_frame(&mut self, payload: &str) -> Result<()> {
-        let frame = Self::encode_frame(payload);
+        let frame = TestClient::encode_frame(payload);
         self.send_raw(&frame).await
     }
 

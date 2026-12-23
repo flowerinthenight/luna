@@ -4,6 +4,7 @@ mod health_server;
 mod metrics;
 mod op_handler;
 mod tcp_server;
+mod tls;
 mod utils;
 
 use anyhow::{Result, anyhow, bail};
@@ -51,6 +52,20 @@ fn main() -> Result<()> {
 
     let extensions = parse_extensions(&args.extensions, args.s3_credential_chain)?;
     let s3_region = validate_s3_config(args.s3_credential_chain, args.s3_region.as_deref())?;
+    let tls_acceptor = tls::build_tls_acceptor(
+        args.tls_cert.as_deref(),
+        args.tls_key.as_deref(),
+        args.tls_client_ca.as_deref(),
+    )?;
+    if tls_acceptor.is_some() {
+        if args.tls_client_ca.is_some() {
+            info!("tls enabled (mutual TLS)");
+        } else {
+            info!("tls enabled (server authentication)");
+        }
+    } else {
+        info!("tls disabled (plaintext mode)");
+    }
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -145,6 +160,7 @@ fn main() -> Result<()> {
         max_concurrent_queries,
         query_timeout,
         metrics.clone(),
+        tls_acceptor,
     ))?;
 
     if !*shutdown_rx.borrow() {
@@ -389,6 +405,9 @@ mod tests {
             hedge_table: "luna".to_string(),
             hedge_lockname: "luna".to_string(),
             passwd: "?".to_string(),
+            tls_cert: None,
+            tls_key: None,
+            tls_client_ca: None,
             max_concurrent_queries: 1,
             query_timeout: None,
             memory_limit: None,

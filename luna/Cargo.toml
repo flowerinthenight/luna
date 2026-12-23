@@ -21,7 +21,12 @@ log = { workspace = true }
 memchr = { workspace = true }
 num_cpus = { workspace = true }
 rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
 scopeguard = { workspace = true }
 tokio = { workspace = true }
+tokio-rustls = { workspace = true }
 tokio-stream = { workspace = true }
 tokio-util = { workspace = true }
+
+[dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }

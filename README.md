@@ -154,7 +154,27 @@ AUTH <password>\r\n
 
 Luna's authentication is per connection. Once authenticated, a client can continue sending commands to Luna for the duration of the connection. An invalid authentication will terminate the connection.
 
-The `AUTH` command is sent unencrypted. It does not protect against an attacker who has enough access to the network to perform eavesdropping.
+The `AUTH` command is sent unencrypted when TLS is disabled. Enable `--tls-cert` and `--tls-key` (and optionally `--tls-client-ca` for mutual TLS) to encrypt `AUTH`, SQL statements, and Arrow IPC responses in transit.
+
+#### [TLS and mutual TLS]
+
+Pass `--tls-cert` and `--tls-key` (PEM files) to terminate TLS on `--api-host-port`. Add `--tls-client-ca` to require and verify client certificates against a CA bundle (mutual TLS):
+
+```sh
+# Server-authenticated TLS
+luna --api-host-port 0.0.0.0:7688 \
+  --tls-cert /etc/luna/server.pem \
+  --tls-key /etc/luna/server.key \
+  --passwd <password>
+
+# Mutual TLS (mTLS)
+luna --api-host-port 0.0.0.0:7688 \
+  --tls-cert /etc/luna/server.pem \
+  --tls-key /etc/luna/server.key \
+  --tls-client-ca /etc/luna/client-ca.pem
+```
+
+When all three flags are omitted, Luna listens in plaintext mode as before. Partial flag combinations or unreadable/invalid PEM files abort startup with a non-zero exit before binding the TCP listener. Note that `--health-host-port` stays plain HTTP for in-cluster probes.
 
 ## Flags
 
@@ -164,6 +184,9 @@ The `AUTH` command is sent unencrypted. It does not protect against an attacker 
 | `--health-host-port` | `?` (disabled) | Optional HTTP/1.1 health, readiness, and Prometheus metrics listen address (`host:port`). |
 | `--db-home-dir` | `/tmp` | DuckDB home directory. |
 | `--passwd` | `?` (disabled) | Require per-connection `AUTH <password>` when set. |
+| `--tls-cert` | none | Optional path to TLS server certificate chain PEM file. |
+| `--tls-key` | none | Optional path to TLS server private key PEM file. |
+| `--tls-client-ca` | none | Optional path to client CA bundle PEM file for mutual TLS (requires `--tls-cert` and `--tls-key`). |
 | `--max-concurrent-queries` | host CPU count | Maximum number of statements executing against DuckDB concurrently. Requests above the limit wait in FIFO order. |
 | `--query-timeout` | none | Optional per-statement execution timeout in seconds. Timed-out statements are interrupted and return an error while keeping the connection open if no result bytes have been sent yet. |
 | `--memory-limit` | DuckDB default | Optional DuckDB memory limit (for example, `64GB`, `512MiB`, or `80%`). |

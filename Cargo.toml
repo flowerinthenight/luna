@@ -26,7 +26,9 @@ num_cpus = "1.17.0"
 # We don't depend directly on rustls, but it's panicking without this.
 # Reference: https://github.com/rustls/rustls/issues/1938
 rustls = { version = "0.23.35", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls-pemfile = "2.2.0"
 scopeguard = "1.2.0"
 tokio = { version = "1.48.0", features = ["full"] }
+tokio-rustls = { version = "0.26.3", default-features = false, features = ["ring", "tls12", "logging"] }
 tokio-stream = "0.1.17"
 tokio-util = { version = "0.7.16", features = ["codec"] }

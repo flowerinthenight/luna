@@ -16,10 +16,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::AsyncWriteExt,
-    net::{TcpListener, TcpStream},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
     sync::{Semaphore, mpsc, watch},
 };
+use tokio_rustls::TlsAcceptor;
 use tokio_stream::StreamExt;
 use tokio_util::codec::{Decoder, FramedRead};
 
@@ -39,6 +40,9 @@ const MAX_CONTROL_LINE_LEN: usize = 4096;
 
 /// Bounded response channel capacity between `spawn_blocking` and socket writer.
 const RESPONSE_CHANNEL_CAP: usize = 4;
+
+/// Maximum time allowed for a per-connection TLS handshake.
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Request {
@@ -189,6 +193,7 @@ pub struct TcpServer {
     semaphore: Arc<Semaphore>,
     query_timeout: Option<Duration>,
     metrics: Arc<ServerMetrics>,
+    tls_acceptor: Option<Arc<TlsAcceptor>>,
 }
 
 impl TcpServer {
@@ -199,6 +204,7 @@ impl TcpServer {
         max_concurrent_queries: usize,
         query_timeout: Option<Duration>,
         metrics: Arc<ServerMetrics>,
+        tls_acceptor: Option<TlsAcceptor>,
     ) -> Result<Self> {
         let listener = TcpListener::bind(host_port)
             .await
@@ -212,6 +218,7 @@ impl TcpServer {
             semaphore: Arc::new(Semaphore::new(max_concurrent_queries.max(1))),
             query_timeout,
             metrics,
+            tls_acceptor: tls_acceptor.map(Arc::new),
         })
     }
 
@@ -222,6 +229,7 @@ impl TcpServer {
         let listener = self.listener;
         let query_timeout = self.query_timeout;
         let metrics = self.metrics;
+        let tls_acceptor = self.tls_acceptor;
 
         run_accept_loop(
             || listener.accept(),
@@ -241,8 +249,35 @@ impl TcpServer {
                 let pass_hash = pass_hash.clone();
                 let semaphore = semaphore.clone();
                 let metrics = metrics.clone();
+                let tls_acceptor = tls_acceptor.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = handle_stream(
+                    if let Some(acceptor) = tls_acceptor {
+                        let tls_stream =
+                            match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await {
+                                Ok(Ok(s)) => s,
+                                Ok(Err(e)) => {
+                                    warn!("tls handshake failed ({}): {}", s_addr, e);
+                                    return;
+                                }
+                                Err(_) => {
+                                    warn!("tls handshake timed out ({})", s_addr);
+                                    return;
+                                }
+                            };
+                        if let Err(e) = handle_stream(
+                            tls_stream,
+                            conn,
+                            pass_hash,
+                            semaphore,
+                            query_timeout,
+                            metrics,
+                            s_addr.clone(),
+                        )
+                        .await
+                        {
+                            warn!("connection error ({}): {}", s_addr, e);
+                        }
+                    } else if let Err(e) = handle_stream(
                         stream,
                         conn,
                         pass_hash,
@@ -313,17 +348,20 @@ enum DbOp {
     Query(String),
 }
 
-async fn handle_stream(
-    stream: TcpStream,
+async fn handle_stream<S>(
+    stream: S,
     conn: Connection,
     pass_hash: Arc<String>,
     semaphore: Arc<Semaphore>,
     query_timeout: Option<Duration>,
     metrics: Arc<ServerMetrics>,
     s_addr: String,
-) -> Result<()> {
+) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let _conn_guard = metrics.track_connection();
-    let (read_half, mut write_half) = stream.into_split();
+    let (read_half, mut write_half) = tokio::io::split(stream);
     let mut framed = FramedRead::new(read_half, FrameDecoder);
     let mut authenticated = pass_hash.is_empty();
     let mut conn_slot = Some(conn);
