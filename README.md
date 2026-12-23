@@ -161,6 +161,7 @@ The `AUTH` command is sent unencrypted. It does not protect against an attacker 
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--api-host-port` | `0.0.0.0:7688` | TCP API listen address (`host:port`). |
+| `--health-host-port` | `?` (disabled) | Optional HTTP/1.1 health, readiness, and Prometheus metrics listen address (`host:port`). |
 | `--db-home-dir` | `/tmp` | DuckDB home directory. |
 | `--passwd` | `?` (disabled) | Require per-connection `AUTH <password>` when set. |
 | `--max-concurrent-queries` | host CPU count | Maximum number of statements executing against DuckDB concurrently. Requests above the limit wait in FIFO order. |
@@ -204,6 +205,30 @@ docker run --rm --network none -p 7688:7688 luna \
 - **AWS EKS (IRSA or Pod Identity) and EC2 instance profiles:** Pass `--s3-credential-chain` (and optionally `--s3-region ap-southeast-5`). Luna automatically loads `httpfs` and `aws` and creates the database-wide `luna_s3_default` secret backed by DuckDB's AWS `credential_chain` provider. No static keys are written to disk.
 - **Startup initialization SQL:** Pass `--init-sql /path/to/init.sql` to execute a multi-statement SQL file (for example, shared views, tables, or non-AWS secrets) after extensions and any S3 secret are configured, and before the TCP listener binds. Prefer `--s3-credential-chain` on AWS; if `--init-sql` holds static credentials, restrict its permissions to `0600`.
 - **AWS ASG script:** `luna/scripts/startup-aws-asg.sh` honors optional environment variables: `LUNA_EXTENSIONS`, `LUNA_EXTENSION_DIRECTORY`, `LUNA_OFFLINE_EXTENSIONS`, `LUNA_S3_CREDENTIAL_CHAIN`, `LUNA_S3_REGION`, and `LUNA_INIT_SQL`.
+
+#### Health probes and Prometheus metrics
+
+When `--health-host-port` is set to a value other than `?` (for example, `0.0.0.0:7689`), Luna starts an HTTP/1.1 observability listener without requiring `AUTH`:
+
+- `GET /healthz`: returns `200 OK` while the process is running.
+- `GET /readyz`: returns `200 OK` once DuckDB initialization and the TCP listener bind succeed, and transitions to `503 Service Unavailable` immediately when `SIGINT` or `SIGTERM` is received while in-flight queries drain.
+- `GET /metrics`: returns Prometheus exposition text (`Content-Type: text/plain; version=0.0.4`) with `luna_active_connections`, `luna_active_queries`, `luna_queued_queries`, `luna_max_concurrent_queries`, `luna_queries_total{status="ok|error|timeout|cancelled"}`, and `luna_duckdb_memory_bytes`.
+- Unknown paths return `404 Not Found`, and non-GET requests to known paths return `405 Method Not Allowed`.
+
+```yaml
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 7689
+  initialDelaySeconds: 5
+  periodSeconds: 10
+readinessProbe:
+  httpGet:
+    path: /readyz
+    port: 7689
+  initialDelaySeconds: 2
+  periodSeconds: 5
+```
 
 ## Build and run (local)
 

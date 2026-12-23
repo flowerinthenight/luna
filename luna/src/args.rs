@@ -15,6 +15,10 @@ pub struct Args {
     #[arg(long, default_value = "0.0.0.0:7688")]
     pub api_host_port: String,
 
+    /// Optional HTTP health, readiness, and Prometheus metrics host:port (disabled when "?")
+    #[arg(long, default_value = "?")]
+    pub health_host_port: String,
+
     /// DB home directory
     #[arg(long, default_value = "/tmp")]
     pub db_home_dir: String,

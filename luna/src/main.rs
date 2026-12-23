@@ -1,5 +1,7 @@
 mod args;
 mod gen_work;
+mod health_server;
+mod metrics;
 mod op_handler;
 mod tcp_server;
 mod utils;
@@ -9,8 +11,10 @@ use args::Args;
 use bcrypt::hash;
 use clap::Parser;
 use duckdb::{Config, Connection, params};
+use health_server::HealthServer;
 use hedge_rs::*;
 use log::*;
+use metrics::ServerMetrics;
 use std::{
     fs::{self, OpenOptions},
     path::Path,
@@ -49,9 +53,6 @@ fn main() -> Result<()> {
     let s3_region = validate_s3_config(args.s3_credential_chain, args.s3_region.as_deref())?;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    ctrlc::set_handler(move || {
-        let _ = shutdown_tx.send(true);
-    })?;
 
     let config = build_duckdb_config(&args)?;
     let base_conn = Connection::open_in_memory_with_flags(config)
@@ -80,6 +81,16 @@ fn main() -> Result<()> {
         run_init_sql(&base_conn, init_sql_path)?;
         info!("executed init SQL from '{init_sql_path}'");
     }
+
+    let metrics_conn = base_conn
+        .try_clone()
+        .map_err(|e| anyhow!("failed to clone DuckDB connection for metrics: {e}"))?;
+    let metrics = Arc::new(ServerMetrics::new(max_concurrent_queries, Some(metrics_conn)));
+    let shutdown_metrics = metrics.clone();
+    ctrlc::set_handler(move || {
+        shutdown_metrics.set_ready(false);
+        let _ = shutdown_tx.send(true);
+    })?;
 
     let mut op = vec![];
     if args.hedge_db != "?" {
@@ -119,15 +130,41 @@ fn main() -> Result<()> {
 
     let query_timeout = args.query_timeout.map(|secs| Duration::from_secs(secs as u64));
 
+    let (health_shutdown_tx, health_shutdown_rx) = watch::channel(false);
+    let health_handle = if args.health_host_port != "?" {
+        let health_server = rt.block_on(HealthServer::bind(&args.health_host_port, metrics.clone()))?;
+        Some(rt.spawn(health_server.run(health_shutdown_rx)))
+    } else {
+        None
+    };
+
     let server = rt.block_on(TcpServer::bind(
         &args.api_host_port,
         base_conn,
         Arc::new(pass_hash),
         max_concurrent_queries,
         query_timeout,
+        metrics.clone(),
     ))?;
 
+    if !*shutdown_rx.borrow() {
+        metrics.set_ready(true);
+    }
+
     rt.block_on(server.run(shutdown_rx));
+    metrics.set_ready(false);
+
+    if let Some(handle) = health_handle {
+        // Keep /readyz returning 503 and /healthz returning 200 while in-flight queries drain.
+        rt.block_on(async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while metrics.in_flight_queries() > 0 && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            let _ = health_shutdown_tx.send(true);
+            let _ = handle.await;
+        });
+    }
     rt.shutdown_timeout(Duration::from_secs(5));
 
     if !op.is_empty() {
@@ -345,6 +382,7 @@ mod tests {
     fn base_args() -> Args {
         Args {
             api_host_port: "127.0.0.1:0".to_string(),
+            health_host_port: "?".to_string(),
             db_home_dir: "/tmp".to_string(),
             node_id: "127.0.0.1:0".to_string(),
             hedge_db: "?".to_string(),

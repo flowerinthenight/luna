@@ -1,4 +1,7 @@
-use crate::gen_work::{encode_status_ipc, proto_duck_execute, proto_duck_query};
+use crate::{
+    gen_work::{encode_status_ipc, proto_duck_execute, proto_duck_query},
+    metrics::ServerMetrics,
+};
 use anyhow::{Result, anyhow};
 use bcrypt::verify;
 use bytes::BytesMut;
@@ -185,6 +188,7 @@ pub struct TcpServer {
     pass_hash: Arc<String>,
     semaphore: Arc<Semaphore>,
     query_timeout: Option<Duration>,
+    metrics: Arc<ServerMetrics>,
 }
 
 impl TcpServer {
@@ -194,6 +198,7 @@ impl TcpServer {
         pass_hash: Arc<String>,
         max_concurrent_queries: usize,
         query_timeout: Option<Duration>,
+        metrics: Arc<ServerMetrics>,
     ) -> Result<Self> {
         let listener = TcpListener::bind(host_port)
             .await
@@ -206,6 +211,7 @@ impl TcpServer {
             pass_hash,
             semaphore: Arc::new(Semaphore::new(max_concurrent_queries.max(1))),
             query_timeout,
+            metrics,
         })
     }
 
@@ -215,6 +221,7 @@ impl TcpServer {
         let semaphore = self.semaphore;
         let listener = self.listener;
         let query_timeout = self.query_timeout;
+        let metrics = self.metrics;
 
         run_accept_loop(
             || listener.accept(),
@@ -233,9 +240,18 @@ impl TcpServer {
 
                 let pass_hash = pass_hash.clone();
                 let semaphore = semaphore.clone();
+                let metrics = metrics.clone();
                 tokio::spawn(async move {
-                    if let Err(e) =
-                        handle_stream(stream, conn, pass_hash, semaphore, query_timeout, s_addr.clone()).await
+                    if let Err(e) = handle_stream(
+                        stream,
+                        conn,
+                        pass_hash,
+                        semaphore,
+                        query_timeout,
+                        metrics,
+                        s_addr.clone(),
+                    )
+                    .await
                     {
                         warn!("connection error ({}): {}", s_addr, e);
                     }
@@ -303,8 +319,10 @@ async fn handle_stream(
     pass_hash: Arc<String>,
     semaphore: Arc<Semaphore>,
     query_timeout: Option<Duration>,
+    metrics: Arc<ServerMetrics>,
     s_addr: String,
 ) -> Result<()> {
+    let _conn_guard = metrics.track_connection();
     let (read_half, mut write_half) = stream.into_split();
     let mut framed = FramedRead::new(read_half, FrameDecoder);
     let mut authenticated = pass_hash.is_empty();
@@ -383,7 +401,10 @@ async fn handle_stream(
             }
         };
 
+        let queued_guard = metrics.track_queued_query();
         let permit = semaphore.clone().acquire_owned().await?;
+        drop(queued_guard);
+        let active_guard = metrics.track_active_query();
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(RESPONSE_CHANNEL_CAP);
         let conn = conn_slot.take().expect("connection present between statements");
         let interrupt_handle = conn.interrupt_handle();
@@ -393,6 +414,7 @@ async fn handle_stream(
 
         let join = tokio::task::spawn_blocking(move || {
             let _permit = permit;
+            let _active_guard = active_guard;
             let res = match op {
                 DbOp::Execute(sql) => proto_duck_execute(&conn, sql, &tx),
                 DbOp::Query(sql) => proto_duck_query(&conn, sql, &tx),
@@ -464,7 +486,8 @@ async fn handle_stream(
         drop(rx);
 
         if disconnected {
-            // Let the blocking task finish unwinding DuckDB and drop `_permit`.
+            metrics.record_query_cancelled();
+            // Let the blocking task finish unwinding DuckDB and drop `_permit` and `_active_guard`.
             break;
         }
 
@@ -472,6 +495,7 @@ async fn handle_stream(
         conn_slot = Some(conn);
 
         if timed_out {
+            metrics.record_query_timeout();
             let secs = query_timeout.map(|d| d.as_secs()).unwrap_or_default();
             if bytes_written == 0 {
                 let err_msg = format!("query timed out after {secs}s");
@@ -489,8 +513,13 @@ async fn handle_stream(
             break;
         }
 
-        if let Err(e) = res {
-            warn!("database execution error ({}): {}", s_addr, e);
+        match res {
+            Ok(outcome) if !outcome.failed => metrics.record_query_ok(),
+            Ok(_) => metrics.record_query_error(),
+            Err(e) => {
+                metrics.record_query_error();
+                warn!("database execution error ({}): {}", s_addr, e);
+            }
         }
     }
 

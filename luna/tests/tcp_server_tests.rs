@@ -816,3 +816,153 @@ async fn pipelined_requests_preserved_during_disconnect_monitoring() {
     assert_eq!(c1.value(0), 5_000_000);
     assert_eq!(c2.value(0), 999);
 }
+
+async fn http_request(addr: &str, method: &str, path: &str) -> (String, String, String) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect health port");
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write http request");
+    let mut resp = Vec::new();
+    timeout(Duration::from_secs(3), stream.read_to_end(&mut resp))
+        .await
+        .expect("read http response timeout")
+        .expect("read http response");
+    let text = String::from_utf8_lossy(&resp).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").expect("http header separator");
+    let (status_line, headers) = head.split_once("\r\n").unwrap_or((head, ""));
+    (status_line.to_string(), headers.to_string(), body.to_string())
+}
+
+#[tokio::test]
+async fn health_and_readiness_endpoints_and_shutdown_transition() {
+    let health_port = common::allocate_port().expect("allocate health port");
+    let health_addr = format!("127.0.0.1:{health_port}");
+    let server = TestServer::spawn(&["--health-host-port", &health_addr])
+        .await
+        .expect("spawn server with health endpoint");
+
+    let (status, _, _) = http_request(&health_addr, "GET", "/healthz").await;
+    assert!(status.contains("200"), "unexpected /healthz status: {status}");
+
+    let (status, _, _) = http_request(&health_addr, "GET", "/readyz").await;
+    assert!(status.contains("200"), "unexpected /readyz status: {status}");
+
+    let (status, _, _) = http_request(&health_addr, "GET", "/does-not-exist").await;
+    assert!(status.contains("404"), "unexpected 404 status: {status}");
+
+    let (status, headers, _) = http_request(&health_addr, "POST", "/healthz").await;
+    assert!(status.contains("405"), "unexpected 405 status: {status}");
+    assert!(
+        headers.to_lowercase().contains("allow: get"),
+        "expected Allow: GET header, got:\n{headers}"
+    );
+
+    // Keep an in-flight query running so the process stays alive to observe /readyz -> 503.
+    let mut client = server.connect().await.expect("connect sql client");
+    client
+        .send_frame(&format!("q:{SLOW_CPU_QUERY}"))
+        .await
+        .expect("send slow query");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    #[cfg(unix)]
+    {
+        let pid = server.child.id().to_string();
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .expect("send SIGTERM");
+        assert!(status.success(), "kill -TERM failed");
+
+        let mut saw_503 = false;
+        for _ in 0..40 {
+            let (ready_status, _, _) = http_request(&health_addr, "GET", "/readyz").await;
+            if ready_status.contains("503") {
+                saw_503 = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(saw_503, "expected /readyz to transition to 503 on SIGTERM");
+
+        let (health_status, _, _) = http_request(&health_addr, "GET", "/healthz").await;
+        assert!(
+            health_status.contains("200"),
+            "expected /healthz to remain 200 while draining, got: {health_status}"
+        );
+    }
+
+    drop(client);
+}
+
+#[tokio::test]
+async fn metrics_endpoint_reports_counters_and_duckdb_memory() {
+    let health_port = common::allocate_port().expect("allocate health port");
+    let health_addr = format!("127.0.0.1:{health_port}");
+    let server = TestServer::spawn(&["--health-host-port", &health_addr, "--max-concurrent-queries", "3"])
+        .await
+        .expect("spawn server with metrics");
+
+    let mut client = server.connect().await.expect("connect");
+    let _ = client.query("SELECT 1;").await.expect("ok query");
+    let _ = client
+        .query("SELECT * FROM table_does_not_exist_metrics;")
+        .await
+        .expect("err query");
+
+    let (status, headers, body) = http_request(&health_addr, "GET", "/metrics").await;
+    assert!(status.contains("200"), "unexpected /metrics status: {status}");
+    assert!(
+        headers.to_lowercase().contains("text/plain; version=0.0.4"),
+        "unexpected content-type headers:\n{headers}"
+    );
+
+    for expected in [
+        "luna_active_connections 1",
+        "luna_active_queries 0",
+        "luna_queued_queries 0",
+        "luna_max_concurrent_queries 3",
+        "luna_queries_total{status=\"ok\"} 1",
+        "luna_queries_total{status=\"error\"} 1",
+        "luna_queries_total{status=\"timeout\"} 0",
+        "luna_queries_total{status=\"cancelled\"} 0",
+    ] {
+        assert!(body.contains(expected), "missing {expected:?} in:\n{body}");
+    }
+
+    let mem_line = body
+        .lines()
+        .find(|line| line.starts_with("luna_duckdb_memory_bytes "))
+        .expect("missing luna_duckdb_memory_bytes line");
+    let mem_val: u64 = mem_line
+        .split_ascii_whitespace()
+        .nth(1)
+        .expect("mem value")
+        .parse()
+        .expect("non-negative u64");
+    let _ = mem_val;
+}
+
+#[tokio::test]
+async fn health_bind_failure_exits_nonzero() {
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("bind occupied port");
+    let occupied_addr = occupied.local_addr().unwrap().to_string();
+    let home_dir = common::db_home_dir().await.expect("db home dir");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_luna"))
+        .arg("--api-host-port")
+        .arg("127.0.0.1:0")
+        .arg("--db-home-dir")
+        .arg(home_dir)
+        .arg("--health-host-port")
+        .arg(&occupied_addr)
+        .output()
+        .expect("run luna with occupied health port");
+
+    assert!(!out.status.success(), "occupied --health-host-port must exit non-zero");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("failed to bind") || stderr.contains("Address already in use"),
+        "expected bind error in stderr, got:\n{stderr}"
+    );
+    drop(occupied);
+}

@@ -51,7 +51,7 @@ pub async fn db_home_dir() -> Result<&'static str> {
     Ok(dir.as_str())
 }
 
-fn allocate_port() -> Result<u16> {
+pub fn allocate_port() -> Result<u16> {
     let mut used = USED_PORTS.get_or_init(|| Mutex::new(HashSet::new())).lock().unwrap();
     for _ in 0..100 {
         let listener = TcpListener::bind("127.0.0.1:0")?;
