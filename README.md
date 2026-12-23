@@ -13,7 +13,7 @@
 
 Available client libraries:
 
-* [`luna-go`](https://github.com/luna-hq/luna-go/) - SQL driver for Go
+* [`luna-go`](https://github.com/flowerinthenight/luna-go/) - SQL driver for Go
 
 ## API specs
 
