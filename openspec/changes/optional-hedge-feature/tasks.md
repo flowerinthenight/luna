@@ -13,7 +13,7 @@
 ## 3. Docker, CI, and docs
 
 - [ ] 3.1 Add `ARG ENABLE_HEDGE=true` to `Dockerfile` so `--build-arg ENABLE_HEDGE=false` runs `cargo build --release --no-default-features` while keeping the default image unchanged; verify Dockerfile syntax and both build paths
-- [ ] 3.2 Update `.github/workflows/main.yml` to check both default features and `--no-default-features` builds (optional CI guard)
+- [ ] 3.2 Update `.github/workflows/default.yml` to check both default features and `--no-default-features` builds (optional CI guard)
 - [ ] 3.3 Document building with and without the `hedge` feature (and `ENABLE_HEDGE=false` for Docker) in `README.md`
 
 ## 4. Final verification

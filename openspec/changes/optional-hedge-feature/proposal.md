@@ -31,7 +31,7 @@ Code and packaging:
 - `luna/Cargo.toml`: adds `default = ["hedge"]`, `hedge = ["dep:hedge_rs"]`, and marks `hedge_rs` optional.
 - `luna/src/main.rs`: wraps `mod op_handler`, `hedge_rs` imports, cluster init, and `mg.close()` in `#[cfg(feature = "hedge")]`, and adds the fail-fast check under `#[cfg(not(feature = "hedge"))]` when `--hedge-db != "?"`.
 - `Dockerfile`: adds `ARG ENABLE_HEDGE=true` to toggle `--no-default-features` during `cargo build --release`.
-- `.github/workflows/main.yml` (optional task): verifies both default and `--no-default-features` builds in CI.
+- `.github/workflows/default.yml` (optional task): verifies both default and `--no-default-features` builds in CI.
 
 Dependencies: no new crates added. Builds with `--no-default-features` omit `hedge_rs` and its transitive Spanner dependency tree.
 

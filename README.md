@@ -1,7 +1,7 @@
 > [!CAUTION]
 > **Alpha-level software.** Development is actively ongoing. API will most likely change.
 
-[![main](https://github.com/flowerinthenight/luna/actions/workflows/main.yml/badge.svg)](https://github.com/flowerinthenight/luna/actions/workflows/main.yml)
+[![default](https://github.com/flowerinthenight/luna/actions/workflows/default.yml/badge.svg)](https://github.com/flowerinthenight/luna/actions/workflows/default.yml)
 
 ## Overview
 
