@@ -14,15 +14,8 @@ use bcrypt::hash;
 use clap::Parser;
 use duckdb::{Config, Connection, params};
 use health_server::HealthServer;
-#[cfg(feature = "hedge")]
-use hedge_rs::*;
 use log::*;
 use metrics::ServerMetrics;
-#[cfg(feature = "hedge")]
-use std::sync::{
-    Mutex,
-    mpsc::{Receiver, Sender, channel},
-};
 use std::{
     fs::{self, OpenOptions},
     path::Path,
@@ -34,6 +27,8 @@ use std::{
 };
 use tcp_server::TcpServer;
 use tokio::{runtime::Builder, sync::watch};
+#[cfg(feature = "hedge")]
+use tokio_util::sync::CancellationToken;
 
 #[macro_use(defer)]
 extern crate scopeguard;
@@ -118,38 +113,25 @@ fn main() -> Result<()> {
         let _ = shutdown_tx.send(true);
     })?;
 
-    #[cfg(feature = "hedge")]
-    let mut op = vec![];
-    #[cfg(feature = "hedge")]
-    if args.hedge_db != "?" {
-        let (tx_comms, rx_comms): (Sender<Comms>, Receiver<Comms>) = channel();
-        op = vec![Arc::new(Mutex::new(
-            OpBuilder::new()
-                .id(args.node_id.clone())
-                .db(args.hedge_db)
-                .table(args.hedge_table)
-                .name(args.hedge_lockname)
-                .lease_ms(3_000)
-                .tx_comms(Some(tx_comms.clone()))
-                .build(),
-        ))];
-
-        {
-            let mut mg = match op[0].lock() {
-                Err(e) => return Err(anyhow!("{e}")),
-                Ok(v) => v,
-            };
-
-            mg.run()?;
-        }
-
-        op_handler::run(args.node_id.clone(), rx_comms);
-    }
-
     let rt = Builder::new_multi_thread()
         .max_blocking_threads(max_concurrent_queries + BLOCKING_POOL_HEADROOM)
         .enable_all()
         .build()?;
+
+    #[cfg(feature = "hedge")]
+    let hedge_state = if args.hedge_db != "?" {
+        let hedge_cancel = CancellationToken::new();
+        let op = op_handler::build_op(
+            args.node_id.clone(),
+            args.hedge_db.clone(),
+            args.hedge_table.clone(),
+            args.hedge_lockname.clone(),
+        )?;
+        let hedge_handle = rt.block_on(op.run(hedge_cancel.clone()))?;
+        Some((hedge_cancel, hedge_handle))
+    } else {
+        None
+    };
 
     let mut pass_hash = String::new();
     if args.passwd != "?" {
@@ -194,17 +176,12 @@ fn main() -> Result<()> {
             let _ = handle.await;
         });
     }
-    rt.shutdown_timeout(Duration::from_secs(5));
-
     #[cfg(feature = "hedge")]
-    if !op.is_empty() {
-        let mut mg = match op[0].lock() {
-            Err(e) => return Err(anyhow!("{e}")),
-            Ok(v) => v,
-        };
-
-        mg.close();
+    if let Some((hedge_cancel, hedge_handle)) = hedge_state {
+        hedge_cancel.cancel();
+        let _ = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), hedge_handle).await });
     }
+    rt.shutdown_timeout(Duration::from_secs(5));
 
     Ok(())
 }
