@@ -60,3 +60,185 @@ jobs:
           tar czvf "${ARCHIVE}" luna
           sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256"
           gh release create "${GITHUB_REF_NAME}" "${ARCHIVE}" "${ARCHIVE}.sha256" --generate-notes
+
+  build-edge-image:
+    name: Build and verify luna-edge image (${{ matrix.platform }})
+    needs: test
+    permissions:
+      id-token: write
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build native luna-edge image for hygiene checks
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: ENABLE_HEDGE=false
+          load: true
+          push: false
+          tags: luna-edge:check
+          cache-from: type=gha,scope=luna-edge-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=luna-edge-${{ matrix.arch }}
+
+      - name: Verify non-root user and offline parquet extension
+        run: |
+          set -euo pipefail
+          USER_VAL="$(docker inspect --format '{{.Config.User}}' luna-edge:check)"
+          echo "Config.User=${USER_VAL}"
+          if [ -z "${USER_VAL}" ] || [ "${USER_VAL}" = "0" ] || [ "${USER_VAL}" = "root" ]; then
+            echo "Image must run as a non-root user, got: ${USER_VAL}" >&2
+            exit 1
+          fi
+
+          docker run --rm --entrypoint sh luna-edge:check -c '
+            set -e
+            test -n "$(find /opt/luna/extensions -name aws.duckdb_extension -print -quit)"
+            test -n "$(find /opt/luna/extensions -name httpfs.duckdb_extension -print -quit)"
+            test -n "$(find /opt/luna/extensions -name parquet.duckdb_extension -print -quit)"
+          '
+
+          docker run --rm --network=none -e HOME= --entrypoint bash luna-edge:check -c '
+            set -e
+            /usr/local/bin/luna \
+              --api-host-port 127.0.0.1:17688 \
+              --offline-extensions \
+              --extensions httpfs,aws,parquet \
+              --extension-directory /opt/luna/extensions >/tmp/luna.log 2>&1 &
+            pid=$!
+            trap "kill -TERM $pid 2>/dev/null || true; wait $pid 2>/dev/null || true" EXIT
+            for i in $(seq 1 30); do
+              if ! kill -0 "$pid" 2>/dev/null; then
+                cat /tmp/luna.log
+                exit 1
+              fi
+              if grep -qE ":4518 [0-9A-F:]+ 0A " /proc/net/tcp 2>/dev/null; then
+                break
+              fi
+              sleep 0.5
+            done
+            exec 3<>/dev/tcp/127.0.0.1/17688
+            SQL="x:COPY (SELECT 1 AS a) TO '\''/tmp/t.parquet'\'' (FORMAT PARQUET, COMPRESSION ZSTD)"
+            printf "\$%d\r\n%s\r\n" "${#SQL}" "$SQL" >&3
+            timeout 5 cat <&3 >/tmp/resp.bin || true
+            exec 3>&-
+            test -s /tmp/t.parquet
+            tr -cd "[:print:]\n" </tmp/resp.bin | grep -q "OK"
+          '
+
+      - name: Validate ECR Public configuration
+        env:
+          ROLE_ARN: ${{ vars.EDGE_ECR_PUBLIC_ROLE_ARN }}
+          REGISTRY_ALIAS: ${{ vars.EDGE_ECR_PUBLIC_ALIAS }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ROLE_ARN}" ] || [ -z "${REGISTRY_ALIAS}" ]; then
+            echo "Repository variables EDGE_ECR_PUBLIC_ROLE_ARN and EDGE_ECR_PUBLIC_ALIAS must be set." >&2
+            exit 1
+          fi
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.EDGE_ECR_PUBLIC_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Log in to Amazon ECR Public
+        run: |
+          set -euo pipefail
+          aws ecr-public get-login-password --region us-east-1 \
+            | docker login --username AWS --password-stdin public.ecr.aws
+
+      - name: Push per-arch image by digest
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: ENABLE_HEDGE=false
+          outputs: type=image,name=public.ecr.aws/${{ vars.EDGE_ECR_PUBLIC_ALIAS }}/luna-edge,push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=luna-edge-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=luna-edge-${{ matrix.arch }}
+
+      - name: Export digest artifact
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-edge-manifest:
+    name: Publish multi-arch luna-edge manifest
+    needs: build-edge-image
+    permissions:
+      id-token: write
+      contents: read
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.EDGE_ECR_PUBLIC_ROLE_ARN }}
+          aws-region: us-east-1
+
+      - name: Log in to Amazon ECR Public
+        run: |
+          set -euo pipefail
+          aws ecr-public get-login-password --region us-east-1 \
+            | docker login --username AWS --password-stdin public.ecr.aws
+
+      - name: Create and inspect multi-arch manifest list
+        env:
+          REGISTRY_ALIAS: ${{ vars.EDGE_ECR_PUBLIC_ALIAS }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Release tag must follow semantic versioning vMAJOR.MINOR.PATCH, got: ${TAG}" >&2
+            exit 1
+          fi
+          IMAGE_URI="public.ecr.aws/${REGISTRY_ALIAS}/luna-edge"
+          cd /tmp/digests
+          SOURCES=()
+          for d in *; do
+            SOURCES+=("${IMAGE_URI}@sha256:${d}")
+          done
+          docker buildx imagetools create -t "${IMAGE_URI}:${TAG}" "${SOURCES[@]}"
+          docker buildx imagetools inspect "${IMAGE_URI}:${TAG}"
+          MANIFEST_DIGEST="$(docker buildx imagetools inspect "${IMAGE_URI}:${TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          {
+            echo "### Published Edge Image"
+            echo ""
+            echo "- Tag: \`${IMAGE_URI}:${TAG}\`"
+            echo "- Immutable digest: \`${IMAGE_URI}@${MANIFEST_DIGEST}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
