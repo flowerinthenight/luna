@@ -23,6 +23,8 @@ jobs:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "check"
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -174,7 +176,6 @@ jobs:
           build-args: ENABLE_HEDGE=false
           outputs: type=image,name=public.ecr.aws/${{ vars.EDGE_ECR_PUBLIC_ALIAS }}/luna-edge,push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=luna-edge-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=luna-edge-${{ matrix.arch }}
 
       - name: Export digest artifact
         env:
