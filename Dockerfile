@@ -30,7 +30,7 @@ COPY --from=builder /app/target/release/luna /usr/local/bin/luna
 USER luna
 RUN /usr/local/bin/luna \
         --api-host-port 127.0.0.1:17688 \
-        --extensions httpfs,aws \
+        --extensions httpfs,aws,parquet \
         --extension-directory /opt/luna/extensions & \
     pid=$!; \
     i=0; \
@@ -48,7 +48,8 @@ RUN /usr/local/bin/luna \
     kill -TERM "$pid" 2>/dev/null || true; \
     wait "$pid" 2>/dev/null || true; \
     test -n "$(find /opt/luna/extensions -name httpfs.duckdb_extension -print -quit)"; \
-    test -n "$(find /opt/luna/extensions -name aws.duckdb_extension -print -quit)"
+    test -n "$(find /opt/luna/extensions -name aws.duckdb_extension -print -quit)"; \
+    test -n "$(find /opt/luna/extensions -name parquet.duckdb_extension -print -quit)"
 WORKDIR /data
 EXPOSE 7688
 CMD ["luna", "--api-host-port", "0.0.0.0:7688"]
