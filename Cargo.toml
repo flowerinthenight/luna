@@ -3,7 +3,7 @@ resolver = "3"
 members = ["luna"]
 
 [workspace.package]
-version = "0.4.8"
+version = "0.5.0"
 edition = "2024"
 authors = ["flowerinthenight <root@flowerinthenight.com>"]
 license = "Apache-2.0"
